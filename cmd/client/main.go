@@ -255,9 +255,10 @@ func main() {
 		log.Printf("[PROXY] 🔄 Переключение прокси -> %s [%s] (%s)", active.Addr(), active.ModeLabel(), reason)
 	})
 
-	// Probe primary proxy first; only fail over if primary is unreachable, respecting user's chosen active proxy!
+	// Resolve and cache proxy IP(s) BEFORE Android VpnService raises TUN!
 	if len(parsedProxies) > 0 {
-		primaryRes := mtproxy.Probe(ctx, parsedProxies[0], 10*time.Second)
+		mtproxy.WarmupDNSCache(ctx, parsedProxies)
+		primaryRes := mtproxy.Probe(ctx, parsedProxies[0], 15*time.Second)
 		emitEvent("PROXY_RESULT", primaryRes)
 		if primaryRes.OK {
 			log.Printf("[PROXY] ✅ Основной прокси %s [%s] — RTT %d мс (DC%d)",

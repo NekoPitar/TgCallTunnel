@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -527,6 +528,7 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 			}
 			// Transient error: if there is an idle INIT reserve pair available, yield to it immediately!
 			if pm.hasIdleReserve() {
+				pm.logf("[POOL] ⚠️ %s: ошибка звонка (%v) -> передаём эстафету резервной паре", p.ID, err)
 				p.mu.Lock()
 				p.state = StateInit
 				p.lastErr = err.Error()
@@ -537,6 +539,13 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 			p.state = StateRedialing
 			p.lastErr = err.Error()
 			p.mu.Unlock()
+
+			if kind, _ := tgtransport.ClassifyError(err); kind == tgtransport.ErrPrivacyRestricted {
+				pm.logf("[POOL] ⚠️ %s: Telegram ограничил звонок (%v) — проверьте «Звонки: Все» в настройках приватности аккаунтов (повтор через 20s)", p.ID, err)
+				backoff = 20 * time.Second
+			} else {
+				pm.logf("[POOL] ❌ %s: ошибка звонка: %v (повтор через %v)", p.ID, err, backoff)
+			}
 
 			if pm.opts.ProxyMgr != nil {
 				if cur, ok := pm.opts.ProxyMgr.Current(); ok {
@@ -860,7 +869,42 @@ type liveTGNodeDialer struct {
 	nodes map[string]*liveNodeHolder
 }
 
-func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair) (*tgtransport.AccountNode, error) {
+func (d *liveTGNodeDialer) dropNode(pairID string, target *liveNodeHolder) {
+	d.mu.Lock()
+	if cur, ok := d.nodes[pairID]; ok && (target == nil || cur == target) {
+		delete(d.nodes, pairID)
+		cur.cancel()
+	}
+	d.mu.Unlock()
+}
+
+func isTransportDisconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, tok := range []string{
+		"eof",
+		"closed",
+		"reset",
+		"broken pipe",
+		"deadline exceeded",
+		"timeout",
+		"mtproxy",
+		"canceled",
+		"connection refused",
+		"unreachable",
+		"no such host",
+		"engine",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair) (*tgtransport.AccountNode, *liveNodeHolder, error) {
 	d.mu.Lock()
 	if h, ok := d.nodes[pair.ID]; ok {
 		select {
@@ -872,7 +916,7 @@ func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair
 				kind, _ := tgtransport.ClassifyError(err)
 				if kind == tgtransport.ErrAccountDead || kind == tgtransport.ErrFloodWait {
 					d.mu.Unlock()
-					return nil, err
+					return nil, nil, err
 				}
 			}
 		default:
@@ -880,11 +924,16 @@ func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair
 			d.mu.Unlock()
 			select {
 			case <-node.Ready():
-				return node, nil
+				return node, h, nil
 			case err := <-h.errCh:
-				return nil, err
+				d.dropNode(pair.ID, h)
+				if err == nil {
+					err = errors.New("MTProto client exited before ready")
+				}
+				return nil, nil, err
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				d.dropNode(pair.ID, h)
+				return nil, nil, ctx.Err()
 			}
 		}
 	}
@@ -903,7 +952,7 @@ func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair
 	})
 	if err != nil {
 		d.mu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
 
 	nctx, ncancel := context.WithCancel(d.pm.ctx)
@@ -931,27 +980,30 @@ func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair
 			pair.Client.DCID = acc.DCID
 		}
 		pair.mu.Unlock()
-		return node, nil
+		return node, h, nil
 	case err := <-h.errCh:
-		d.mu.Lock()
-		delete(d.nodes, pair.ID)
-		d.mu.Unlock()
+		d.dropNode(pair.ID, h)
 		if err == nil {
 			err = errors.New("MTProto client stopped unexpectedly")
 		}
-		return nil, err
+		return nil, nil, err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		d.dropNode(pair.ID, h)
+		return nil, nil, ctx.Err()
 	}
 }
 
 func (d *liveTGNodeDialer) DialPair(ctx context.Context, pair *AccountPair, onSignaling func(data []byte)) (CallHandle, error) {
-	node, err := d.getOrStartNode(ctx, pair)
+	node, holder, err := d.getOrStartNode(ctx, pair)
 	if err != nil {
 		return nil, err
 	}
 	sess, err := node.DialCall(ctx, pair.Server, onSignaling)
 	if err != nil {
+		// If the MTProto connection/proxy broke underneath this node, drop it so next attempt gets a fresh socket!
+		if isTransportDisconnectErr(err) {
+			d.dropNode(pair.ID, holder)
+		}
 		return nil, err
 	}
 	return &liveCallHandle{sess: sess, api: node.API()}, nil

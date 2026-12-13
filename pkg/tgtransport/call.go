@@ -561,9 +561,13 @@ func NewAccountNode(opts NodeOptions) (*AccountNode, error) {
 	disp.OnPhoneCallSignalingData(n.handleUpdateSignalingData)
 
 	n.client = telegram.NewClient(apiID, apiHash, telegram.Options{
-		SessionStorage: storage,
-		Resolver:       opts.Resolver,
-		UpdateHandler:  disp,
+		SessionStorage:   storage,
+		Resolver:         opts.Resolver,
+		UpdateHandler:    disp,
+		DialTimeout:      20 * time.Second,
+		MigrationTimeout: 25 * time.Second,
+		RetryInterval:    2 * time.Second,
+		MaxRetries:       3,
 		Device: telegram.DeviceConfig{
 			DeviceModel:    devModel,
 			SystemVersion:  sysVer,
@@ -608,6 +612,11 @@ func (n *AccountNode) Run(ctx context.Context) error {
 				acc.Phone = self.Phone
 			}
 		})
+
+		// Ensure call privacy allows calls (best-effort; prevents USER_PRIVACY_RESTRICTED after privacy resets)
+		pctx, pcancel := context.WithTimeout(ctx, 8*time.Second)
+		_ = ConfigureCallPrivacy(pctx, n.api)
+		pcancel()
 
 		// Prime state via UpdatesGetState so Telegram pushes realtime updatePhoneCall & updatePhoneCallSignalingData!
 		_, _ = n.api.UpdatesGetState(ctx)
@@ -654,31 +663,40 @@ func (n *AccountNode) ResolveServerUser(ctx context.Context, peer tgsession.Serv
 	}
 	n.mu.Unlock()
 
+	var lastResolveErr error
+
 	uname := strings.TrimPrefix(strings.TrimSpace(peer.Username), "@")
 	if uname != "" {
 		res, err := n.api.ContactsResolveUsername(ctx, &tg.ContactsResolveUsernameRequest{
 			Username: uname,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("resolve server username @%s: %w", uname, err)
-		}
-		for _, uClass := range res.Users {
-			if u, ok := uClass.(*tg.User); ok && (peer.UserID == 0 || u.ID == peer.UserID) {
-				n.mu.Lock()
-				n.peerHashes[u.ID] = u.AccessHash
-				n.mu.Unlock()
-				return &tg.InputUser{UserID: u.ID, AccessHash: u.AccessHash}, nil
+			kind, _ := ClassifyError(err)
+			if kind == ErrFloodWait || kind == ErrAccountDead {
+				return nil, fmt.Errorf("resolve server username @%s: %w", uname, err)
+			}
+			lastResolveErr = fmt.Errorf("resolve @%s: %w", uname, err)
+			n.logf("[CALL] ⚠️ Не удалось найти @%s (%v), пробуем резервный поиск по контактам/телефону/диалогам...", uname, err)
+		} else {
+			for _, uClass := range res.Users {
+				if u, ok := uClass.(*tg.User); ok && (peer.UserID == 0 || u.ID == peer.UserID) {
+					n.mu.Lock()
+					n.peerHashes[u.ID] = u.AccessHash
+					n.mu.Unlock()
+					return &tg.InputUser{UserID: u.ID, AccessHash: u.AccessHash}, nil
+				}
 			}
 		}
 	}
 
 	if peer.Phone != "" {
+		phoneNorm := "+" + strings.TrimPrefix(strings.TrimSpace(peer.Phone), "+")
 		var rnd [8]byte
 		_, _ = rand.Read(rnd[:])
 		imp, err := n.api.ContactsImportContacts(ctx, []tg.InputPhoneContact{
 			{
 				ClientID:  int64(binary.LittleEndian.Uint64(rnd[:])),
-				Phone:     peer.Phone,
+				Phone:     phoneNorm,
 				FirstName: "TG",
 				LastName:  "Peer",
 			},
@@ -690,6 +708,22 @@ func (n *AccountNode) ResolveServerUser(ctx context.Context, peer tgsession.Serv
 					n.peerHashes[u.ID] = u.AccessHash
 					n.mu.Unlock()
 					return &tg.InputUser{UserID: u.ID, AccessHash: u.AccessHash}, nil
+				}
+			}
+		}
+	}
+
+	// Check existing contacts list by user_id
+	if peer.UserID != 0 {
+		if contactsRes, err := n.api.ContactsGetContacts(ctx, 0); err == nil {
+			if cList, ok := contactsRes.(*tg.ContactsContacts); ok {
+				for _, uClass := range cList.Users {
+					if u, ok := uClass.(*tg.User); ok && u.ID == peer.UserID && u.AccessHash != 0 {
+						n.mu.Lock()
+						n.peerHashes[u.ID] = u.AccessHash
+						n.mu.Unlock()
+						return &tg.InputUser{UserID: u.ID, AccessHash: u.AccessHash}, nil
+					}
 				}
 			}
 		}
@@ -720,7 +754,10 @@ func (n *AccountNode) ResolveServerUser(ctx context.Context, peer tgsession.Serv
 		}
 	}
 
-	return nil, fmt.Errorf("cannot resolve access_hash for server user_id=%d (configure username on server account!)", peer.UserID)
+	if lastResolveErr != nil {
+		return nil, fmt.Errorf("cannot resolve access_hash for server user_id=%d (%v)", peer.UserID, lastResolveErr)
+	}
+	return nil, fmt.Errorf("cannot resolve access_hash for server user_id=%d (configure @username on server account!)", peer.UserID)
 }
 
 // DialCall executes the full honest caller DH VoIP handshake (getDhConfig -> requestCall -> wait accepted -> confirmCall).
@@ -764,7 +801,24 @@ func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, o
 		Protocol: DefaultCallProtocol(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("phone.requestCall: %w", err)
+		if kind, _ := ClassifyError(err); kind == ErrPrivacyRestricted {
+			// Best-effort: add server peer to contacts and retry once
+			_, _ = n.api.ContactsAddContact(ctx, &tg.ContactsAddContactRequest{
+				ID:        inputUser,
+				FirstName: "TG",
+				LastName:  "Server",
+				Phone:     peer.Phone,
+			})
+			reqRes, err = n.api.PhoneRequestCall(ctx, &tg.PhoneRequestCallRequest{
+				UserID:   inputUser,
+				RandomID: randomID + 1,
+				GAHash:   gaHash[:],
+				Protocol: DefaultCallProtocol(),
+			})
+		}
+		if err != nil {
+			return nil, fmt.Errorf("phone.requestCall: %w", err)
+		}
 	}
 
 	callID, accessHash, earlyAccepted, err := extractRequestedCallInfo(reqRes.PhoneCall)

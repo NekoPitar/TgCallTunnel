@@ -59,7 +59,7 @@ flowchart LR
 6. **Вкладка «Главная»:** нажмите **«Подключить»**.
 
 ### Сборка из исходников
-Требуются: Go 1.24+, OpenJDK 17, Android SDK (`platforms;android-35`, `build-tools;35.0.0`), Android NDK (для `CGO` не требуется — `libtgcallclient.so` собирается чистым Go `CGO_ENABLED=0` под `arm64-v8a` и `armeabi-v7a`).
+Требуются: Go 1.24+, OpenJDK 17, Android SDK (`platforms;android-35`, `build-tools;35.0.0`), Android NDK (`r27+` для сборки `libtgcallclient.so` под `arm64-v8a` и `armeabi-v7a`).
 
 ```bash
 # 1. Прогнать unit-тесты Go-ядра
@@ -132,7 +132,7 @@ flowchart LR
 6. **Home tab:** Tap **Connect**.
 
 ### Building from Source
-Requirements: Go 1.24+, OpenJDK 17, Android SDK (`platforms;android-35`, `build-tools;35.0.0`). No NDK is required because the Go client core builds statically with `CGO_ENABLED=0`.
+Requirements: Go 1.24+, OpenJDK 17, Android SDK (`platforms;android-35`, `build-tools;35.0.0`), Android NDK (`r27+` for building `libtgcallclient.so` for `arm64-v8a` and `armeabi-v7a`).
 
 ```bash
 # 1. Run Go unit tests

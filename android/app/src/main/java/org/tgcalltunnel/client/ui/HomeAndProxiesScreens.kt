@@ -347,39 +347,52 @@ fun HomeScreen(
                     if (stats.pairs.isNotEmpty()) {
                         Spacer(Modifier.height(12.dp))
                         stats.pairs.forEach { p ->
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(vertical = 4.dp)
                             ) {
-                                Text(
-                                    text = "${p.id} · DC${p.dcId} (${p.clientUserId}→${p.serverUserId})",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                val stateText = if (p.state == "COOLDOWN" && p.cooldownSec > 0) {
-                                    "FLOOD (${p.cooldownSec}с)"
-                                } else if (p.state == "ACTIVE") {
-                                    "ACTIVE (${p.activeStreams})"
-                                } else {
-                                    p.state
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${p.id} · DC${p.dcId} (${p.clientUserId}→${p.serverUserId})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    val stateText = if (p.state == "COOLDOWN" && p.cooldownSec > 0) {
+                                        "FLOOD (${p.cooldownSec}с)"
+                                    } else if (p.state == "ACTIVE") {
+                                        "ACTIVE (${p.activeStreams})"
+                                    } else {
+                                        p.state
+                                    }
+                                    val stColor = when (p.state) {
+                                        "ACTIVE" -> StatusColors.Connected
+                                        "COOLDOWN" -> StatusColors.FloodWait
+                                        "DEAD" -> StatusColors.Dead
+                                        else -> MaterialTheme.colorScheme.secondary
+                                    }
+                                    Text(
+                                        text = stateText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = stColor
+                                    )
                                 }
-                                val stColor = when (p.state) {
-                                    "ACTIVE" -> StatusColors.Connected
-                                    "COOLDOWN" -> StatusColors.FloodWait
-                                    "DEAD" -> StatusColors.Dead
-                                    else -> MaterialTheme.colorScheme.secondary
+                                if (p.lastError.isNotBlank() && p.state != "ACTIVE") {
+                                    Text(
+                                        text = p.lastError,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
-                                Text(
-                                    text = stateText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = stColor
-                                )
                             }
                         }
                     }

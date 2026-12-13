@@ -63,6 +63,93 @@ func (p ProxyConfig) NormalizedLink() string {
 	return "https://t.me/proxy?" + q.Encode()
 }
 
+type cachedProxyIP struct {
+	ip        string
+	updatedAt time.Time
+}
+
+var (
+	proxyIPCacheMu sync.RWMutex
+	proxyIPCache   = make(map[string]cachedProxyIP) // host -> last working IP
+)
+
+func resolveAndCacheHost(ctx context.Context, host string) (string, error) {
+	if net.ParseIP(host) != nil {
+		return host, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ips, err := net.DefaultResolver.LookupIPAddr(lctx, host)
+	cancel()
+	if err != nil || len(ips) == 0 {
+		if err == nil {
+			err = fmt.Errorf("no IP addresses for %s", host)
+		}
+		return "", err
+	}
+	chosen := ""
+	for _, ip := range ips {
+		if v4 := ip.IP.To4(); v4 != nil {
+			chosen = v4.String()
+			break
+		}
+	}
+	if chosen == "" {
+		chosen = ips[0].IP.String()
+	}
+	proxyIPCacheMu.Lock()
+	proxyIPCache[host] = cachedProxyIP{ip: chosen, updatedAt: time.Now()}
+	proxyIPCacheMu.Unlock()
+	return chosen, nil
+}
+
+// WarmupDNSCache resolves all proxy hostnames BEFORE Android VpnService establishes TUN
+// so subsequent MTProto dials work even when ISP/Android DNS is disrupted during VPN startup.
+func WarmupDNSCache(ctx context.Context, proxies []ProxyConfig) {
+	for _, p := range proxies {
+		if p.Server != "" && net.ParseIP(p.Server) == nil {
+			_, _ = resolveAndCacheHost(ctx, p.Server)
+		}
+	}
+}
+
+func newCachingProxyDial(base dcs.DialFunc) dcs.DialFunc {
+	if base == nil {
+		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		base = d.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || net.ParseIP(host) != nil {
+			return base(ctx, network, addr)
+		}
+
+		// 1. Prefer recently cached IP (<10m) immediately so VPN DNS switches never stall dials.
+		proxyIPCacheMu.RLock()
+		entry, ok := proxyIPCache[host]
+		proxyIPCacheMu.RUnlock()
+		if ok && entry.ip != "" && time.Since(entry.updatedAt) < 10*time.Minute {
+			conn, derr := base(ctx, network, net.JoinHostPort(entry.ip, port))
+			if derr == nil {
+				return conn, nil
+			}
+			// Cached IP failed -> try fresh DNS lookup in case proxy IP rotated.
+			if fresh, rerr := resolveAndCacheHost(ctx, host); rerr == nil && fresh != entry.ip {
+				return base(ctx, network, net.JoinHostPort(fresh, port))
+			}
+			return nil, derr
+		}
+
+		// 2. Otherwise resolve fresh and cache; fall back to stale cache if DNS fails.
+		if fresh, rerr := resolveAndCacheHost(ctx, host); rerr == nil {
+			return base(ctx, network, net.JoinHostPort(fresh, port))
+		}
+		if ok && entry.ip != "" {
+			return base(ctx, network, net.JoinHostPort(entry.ip, port))
+		}
+		return base(ctx, network, addr)
+	}
+}
+
 // Resolver builds a gotd dcs.Resolver routing all Telegram DCs via this MTProxy.
 func (p ProxyConfig) Resolver(dial dcs.DialFunc) (dcs.Resolver, error) {
 	sec := p.SecretRaw
@@ -74,7 +161,7 @@ func (p ProxyConfig) Resolver(dial dcs.DialFunc) (dcs.Resolver, error) {
 		}
 	}
 	return dcs.MTProxy(p.Addr(), sec, dcs.MTProxyOptions{
-		Dial: dial,
+		Dial: newCachingProxyDial(dial),
 	})
 }
 
