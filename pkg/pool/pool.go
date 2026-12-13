@@ -1,0 +1,1364 @@
+package pool
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gotd/td/telegram/dcs"
+	"github.com/gotd/td/tg"
+
+	"tgcalltunnel/pkg/crypto"
+	"tgcalltunnel/pkg/mtproxy"
+	"tgcalltunnel/pkg/mux"
+	"tgcalltunnel/pkg/proto"
+	"tgcalltunnel/pkg/tgsession"
+	"tgcalltunnel/pkg/tgtransport"
+)
+
+// PairState represents the lifecycle status of a (client_session <-> server_session) call pair.
+type PairState string
+
+const (
+	StateInit      PairState = "INIT"
+	StateCalling   PairState = "CALLING"
+	StateActive    PairState = "ACTIVE"
+	StateRedialing PairState = "REDIALING"
+	StateCooldown  PairState = "COOLDOWN"
+	StateDead      PairState = "DEAD"
+)
+
+// ErrNoActivePairs is returned when all pairs are currently dialing, in cooldown, or dead.
+var ErrNoActivePairs = errors.New("pool: no ACTIVE call pairs currently available")
+
+// CallHandle abstracts an active 1-on-1 Telegram call (allows deterministic unit testing of PoolManager).
+type CallHandle interface {
+	SendSignaling(ctx context.Context, data []byte) error
+	Discard(ctx context.Context) error
+	Done() <-chan struct{}
+	API() *tg.Client
+	UploadHybridBlock(ctx context.Context, cipherBlob []byte, nonce [12]byte) (proto.FileRefPayload, error)
+}
+
+// PairDialer abstracts dialing a 1-on-1 call from a client account to a server peer.
+type PairDialer interface {
+	DialPair(ctx context.Context, pair *AccountPair, onSignaling func(data []byte)) (CallHandle, error)
+}
+
+// AccountPair links one client Telegram session to one server Telegram peer.
+type AccountPair struct {
+	ID         string
+	Client     tgsession.AccountSession
+	Server     tgsession.ServerPeer
+	SameDC     bool
+
+	mu            sync.RWMutex
+	state         PairState
+	cooldownUntil time.Time
+	lastErr       string
+	activeSince   time.Time
+	batcher       *mux.Batcher
+	call          CallHandle
+	workerRunning bool
+	stopWorker    context.CancelFunc
+}
+
+func (p *AccountPair) State() PairState {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.state
+}
+
+// MatchPairsByDC pairs client sessions and server peers, prioritizing matching DC IDs (1..5).
+func MatchPairsByDC(clients []tgsession.AccountSession, servers []tgsession.ServerPeer) []*AccountPair {
+	if len(clients) == 0 || len(servers) == 0 {
+		return nil
+	}
+	usedClient := make([]bool, len(clients))
+	usedServer := make([]bool, len(servers))
+	var pairs []*AccountPair
+
+	// Pass 1: exact non-zero DC match
+	for ci, c := range clients {
+		if c.DCID <= 0 {
+			continue
+		}
+		for si, s := range servers {
+			if usedServer[si] || s.DCID <= 0 {
+				continue
+			}
+			if c.DCID == s.DCID {
+				usedClient[ci] = true
+				usedServer[si] = true
+				pairs = append(pairs, &AccountPair{
+					ID:     fmt.Sprintf("pair-%d", len(pairs)+1),
+					Client: c,
+					Server: s,
+					SameDC: true,
+					state:  StateInit,
+				})
+				break
+			}
+		}
+	}
+
+	// Pass 2: pair remaining unmatched clients and servers
+	si := 0
+	for ci, c := range clients {
+		if usedClient[ci] {
+			continue
+		}
+		for si < len(servers) && usedServer[si] {
+			si++
+		}
+		if si >= len(servers) {
+			break
+		}
+		usedClient[ci] = true
+		usedServer[si] = true
+		pairs = append(pairs, &AccountPair{
+			ID:     fmt.Sprintf("pair-%d", len(pairs)+1),
+			Client: c,
+			Server: servers[si],
+			SameDC: c.DCID > 0 && c.DCID == servers[si].DCID,
+			state:  StateInit,
+		})
+	}
+	return pairs
+}
+
+// PairStatusSnapshot reports per-pair telemetry for logs & UI.
+type PairStatusSnapshot struct {
+	ID                   string    `json:"id"`
+	ClientUserID         int64     `json:"client_user_id"`
+	ClientUsername       string    `json:"client_username,omitempty"`
+	ServerUserID         int64     `json:"server_user_id"`
+	ServerUsername       string    `json:"server_username,omitempty"`
+	DCID                 int       `json:"dc_id"`
+	SameDC               bool      `json:"same_dc"`
+	State                PairState `json:"state"`
+	CooldownRemainingSec int       `json:"cooldown_remaining_sec,omitempty"`
+	ActiveDurationSec    int       `json:"active_duration_sec,omitempty"`
+	ActiveStreams        int       `json:"active_streams"`
+	LastError            string    `json:"last_error,omitempty"`
+}
+
+// Snapshot summarizes pool health for the Android Main dashboard and CLI status.
+type Snapshot struct {
+	Active      int                  `json:"active"`
+	Standby     int                  `json:"standby"`
+	Calling     int                  `json:"calling"`
+	Cooldown    int                  `json:"cooldown"`
+	Dead        int                  `json:"dead"`
+	Total       int                  `json:"total"`
+	ActiveProxy string               `json:"active_proxy,omitempty"`
+	ProxyRTTMs  int64                `json:"proxy_rtt_ms,omitempty"`
+	TunnelRTTMs int64                `json:"tunnel_rtt_ms,omitempty"`
+	BytesTx     int64                `json:"bytes_tx"`
+	BytesRx     int64                `json:"bytes_rx"`
+	Pairs       []PairStatusSnapshot `json:"pairs,omitempty"`
+}
+
+// ClientPoolOptions configures the client-side PoolManager.
+type ClientPoolOptions struct {
+	PSK             string
+	APIID           int
+	APIHash         string
+	Clients         []tgsession.AccountSession
+	Servers         []tgsession.ServerPeer
+	Tuning          tgsession.PoolTuning
+	ProxyMgr        *mtproxy.Manager
+	CustomDialer    PairDialer // nil in production (uses live MTProto AccountNodes)
+	PersistSessions bool
+	Logger          *log.Logger
+}
+
+// PoolManager orchestrates a farm of (client <-> server) call pairs, least-loaded sticky routing,
+// FLOOD_WAIT cooldowns, automatic reserve promotion, and transparent failover without dropping VPN.
+type PoolManager struct {
+	opts      ClientPoolOptions
+	box       *crypto.Box
+	pairs     []*AccountPair
+	engine    *mux.Engine
+	clusterID uint64
+
+	rrCounter  atomic.Uint64
+	superWake  chan struct{}
+	firstReady chan struct{}
+	readyOnce  sync.Once
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewPoolManager initializes a client-side PoolManager and its multiplexed L4 Engine.
+func NewPoolManager(parentCtx context.Context, opts ClientPoolOptions) (*PoolManager, error) {
+	opts.Tuning.Normalize()
+	box, err := crypto.NewBox(opts.PSK, 16)
+	if err != nil {
+		return nil, err
+	}
+	pairs := MatchPairsByDC(opts.Clients, opts.Servers)
+	if len(pairs) == 0 {
+		return nil, errors.New("pool: need at least 1 client session and 1 server peer")
+	}
+
+	var cidBuf [8]byte
+	_, _ = rand.Read(cidBuf[:])
+	clusterID := binary.BigEndian.Uint64(cidBuf[:])
+	if clusterID == 0 {
+		clusterID = 1
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	pm := &PoolManager{
+		opts:       opts,
+		box:        box,
+		pairs:      pairs,
+		clusterID:  clusterID,
+		superWake:  make(chan struct{}, 1),
+		firstReady: make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+	}
+
+	if pm.opts.CustomDialer == nil {
+		pm.opts.CustomDialer = &liveTGNodeDialer{
+			pm:    pm,
+			nodes: make(map[string]*liveNodeHolder),
+		}
+	}
+
+	maxPlain := opts.Tuning.MaxChunkBytes - box.Overhead() - proto.FrameHeaderSize - 16
+	if maxPlain < 512 {
+		maxPlain = 512
+	}
+
+	pm.engine = mux.NewEngine(ctx, mux.Config{
+		IsServer:          false,
+		Carrier:           pm,
+		StreamWindowBytes: opts.Tuning.StreamWindowBytes,
+		MaxDataPayload:    maxPlain,
+		OnFileRef:         pm.handleHybridFileRef,
+		Logger:            opts.Logger,
+	})
+	return pm, nil
+}
+
+// Engine returns the L4 stream multiplexer backed by this pool.
+func (pm *PoolManager) Engine() *mux.Engine {
+	return pm.engine
+}
+
+// WaitFirstActive blocks until at least one call pair reaches StateActive or ctx expires.
+func (pm *PoolManager) WaitFirstActive(ctx context.Context) error {
+	select {
+	case <-pm.firstReady:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-pm.ctx.Done():
+		return pm.ctx.Err()
+	}
+}
+
+// Start launches the pool supervisor and keepalive RTT probe loops.
+func (pm *PoolManager) Start() {
+	pm.wg.Add(2)
+	go pm.supervisorLoop()
+	go pm.pingKeepaliveLoop()
+}
+
+// Close hangs up all active calls cleanly via phone.discardCall and shuts down the pool.
+func (pm *PoolManager) Close() error {
+	pm.cancel()
+	_ = pm.engine.Close()
+	for _, p := range pm.pairs {
+		p.mu.Lock()
+		stop := p.stopWorker
+		call := p.call
+		p.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		if call != nil {
+			_ = call.Discard(context.Background())
+		}
+	}
+	pm.wg.Wait()
+	if ld, ok := pm.opts.CustomDialer.(*liveTGNodeDialer); ok {
+		ld.closeAll()
+	}
+	return nil
+}
+
+// SelectPair implements mux.Carrier using least-loaded active stream balancing with round-robin tie-breaking.
+func (pm *PoolManager) SelectPair() (string, int, error) {
+	active := pm.activePairs()
+	if len(active) == 0 {
+		// Wait briefly (up to 4s) in case a reserve pair is mid-promotion!
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) && pm.ctx.Err() == nil {
+			time.Sleep(80 * time.Millisecond)
+			active = pm.activePairs()
+			if len(active) > 0 {
+				break
+			}
+		}
+		if len(active) == 0 {
+			return "", 0, ErrNoActivePairs
+		}
+	}
+
+	startIdx := int(pm.rrCounter.Add(1) % uint64(len(active)))
+	best := active[startIdx]
+	bestLoad := pm.engine.ActivePairLoad(best.ID)
+
+	for i := 1; i < len(active); i++ {
+		cand := active[(startIdx+i)%len(active)]
+		load := pm.engine.ActivePairLoad(cand.ID)
+		if load < bestLoad {
+			best = cand
+			bestLoad = load
+		}
+	}
+
+	best.mu.RLock()
+	b := best.batcher
+	best.mu.RUnlock()
+	maxPay := 4096
+	if b != nil {
+		maxPay = b.MaxPlainFramePayload()
+	}
+	return best.ID, maxPay, nil
+}
+
+// SendFrame implements mux.Carrier, routing frames to pairID if still ACTIVE, or transparently failing over!
+func (pm *PoolManager) SendFrame(pairID string, f proto.Frame) (string, error) {
+	if pairID != "" {
+		if p := pm.findPair(pairID); p != nil {
+			p.mu.RLock()
+			st := p.state
+			b := p.batcher
+			p.mu.RUnlock()
+			if st == StateActive && b != nil {
+				b.Enqueue(f)
+				return pairID, nil
+			}
+		}
+	}
+
+	// Sticky pair is no longer ACTIVE -> failover immediately to another ACTIVE pair!
+	newPairID, _, err := pm.SelectPair()
+	if err != nil {
+		return "", err
+	}
+	if p := pm.findPair(newPairID); p != nil {
+		p.mu.RLock()
+		b := p.batcher
+		p.mu.RUnlock()
+		if b != nil {
+			b.Enqueue(f)
+			return newPairID, nil
+		}
+	}
+	return "", ErrNoActivePairs
+}
+
+func (pm *PoolManager) findPair(id string) *AccountPair {
+	for _, p := range pm.pairs {
+		if p.ID == id {
+			return p
+		}
+	}
+	return nil
+}
+
+func (pm *PoolManager) activePairs() []*AccountPair {
+	var out []*AccountPair
+	for _, p := range pm.pairs {
+		if p.State() == StateActive {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (pm *PoolManager) wakeSupervisor() {
+	select {
+	case pm.superWake <- struct{}{}:
+	default:
+	}
+}
+
+func (pm *PoolManager) supervisorLoop() {
+	defer pm.wg.Done()
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+
+	pm.reconcilePairs()
+	for {
+		select {
+		case <-pm.ctx.Done():
+			return
+		case <-pm.superWake:
+			pm.reconcilePairs()
+		case <-ticker.C:
+			pm.reconcilePairs()
+		}
+	}
+}
+
+func (pm *PoolManager) reconcilePairs() {
+	now := time.Now()
+	targetActive := pm.opts.Tuning.ActivePairs
+	if targetActive > len(pm.pairs) {
+		targetActive = len(pm.pairs)
+	}
+
+	inUse := 0
+	var candidates []*AccountPair
+
+	for _, p := range pm.pairs {
+		p.mu.Lock()
+		// Release expired FLOOD_WAIT cooldowns back to INIT reserve!
+		if p.state == StateCooldown && !now.Before(p.cooldownUntil) {
+			pm.logf("[POOL] %s вышел из FLOOD_WAIT cooldown -> возвращён в резерв (INIT)", p.ID)
+			p.state = StateInit
+			p.cooldownUntil = time.Time{}
+		}
+
+		switch p.state {
+		case StateActive, StateCalling, StateRedialing:
+			if p.workerRunning {
+				inUse++
+			} else {
+				candidates = append(candidates, p)
+			}
+		case StateInit:
+			if !p.workerRunning {
+				candidates = append(candidates, p)
+			}
+		}
+		p.mu.Unlock()
+	}
+
+	// Prioritize same-DC pairs first when promoting from reserve!
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].SameDC != candidates[j].SameDC {
+			return candidates[i].SameDC
+		}
+		return candidates[i].ID < candidates[j].ID
+	})
+
+	needed := targetActive - inUse
+	for i := 0; i < needed && i < len(candidates); i++ {
+		p := candidates[i]
+		p.mu.Lock()
+		if p.workerRunning || p.state == StateDead || p.state == StateCooldown {
+			p.mu.Unlock()
+			continue
+		}
+		wctx, wcancel := context.WithCancel(pm.ctx)
+		p.workerRunning = true
+		p.stopWorker = wcancel
+		if p.state == StateInit {
+			p.state = StateCalling
+		}
+		p.mu.Unlock()
+
+		pm.wg.Add(1)
+		go pm.runPairLifecycle(wctx, p)
+	}
+}
+
+func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
+	defer pm.wg.Done()
+	defer func() {
+		p.mu.Lock()
+		p.workerRunning = false
+		p.stopWorker = nil
+		p.batcher = nil
+		p.call = nil
+		if p.state == StateCalling || p.state == StateRedialing || p.state == StateActive {
+			p.state = StateInit
+		}
+		p.mu.Unlock()
+		pm.wakeSupervisor()
+	}()
+
+	backoff := time.Second
+
+	for ctx.Err() == nil {
+		p.mu.Lock()
+		if p.state != StateRedialing {
+			p.state = StateCalling
+		}
+		p.mu.Unlock()
+
+		pm.logf("[POOL] %s: звонок user_id=%d -> server_id=%d (DC%d)...",
+			p.ID, p.Client.UserID, p.Server.UserID, p.Server.DCID)
+
+		dctx, dcancel := context.WithTimeout(ctx, 35*time.Second)
+		call, err := pm.opts.CustomDialer.DialPair(dctx, p, func(wire []byte) {
+			plain, err := pm.box.OpenPacket(wire)
+			if err != nil {
+				return
+			}
+			_ = pm.engine.HandleBatch(p.ID, plain)
+		})
+		dcancel()
+
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if pm.handlePairError(p, err) {
+				// Entered COOLDOWN or DEAD -> exit worker so supervisor immediately promotes a reserve pair!
+				return
+			}
+			// Transient error: if there is an idle INIT reserve pair available, yield to it immediately!
+			if pm.hasIdleReserve() {
+				p.mu.Lock()
+				p.state = StateInit
+				p.lastErr = err.Error()
+				p.mu.Unlock()
+				return
+			}
+			p.mu.Lock()
+			p.state = StateRedialing
+			p.lastErr = err.Error()
+			p.mu.Unlock()
+
+			if pm.opts.ProxyMgr != nil {
+				if cur, ok := pm.opts.ProxyMgr.Current(); ok {
+					pm.opts.ProxyMgr.ReportFailure(cur.Addr(), err.Error())
+				}
+			}
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+
+		backoff = time.Second
+		batcher := mux.NewBatcher(mux.BatcherConfig{
+			BatchInterval: time.Duration(pm.opts.Tuning.BatchIntervalMs) * time.Millisecond,
+			MaxChunkBytes: pm.opts.Tuning.MaxChunkBytes,
+			MaxPPS:        pm.opts.Tuning.MaxPPS,
+			Box:           pm.box,
+			SendSignaling: func(sctx context.Context, pkt []byte) error {
+				return call.SendSignaling(sctx, pkt)
+			},
+		})
+
+		p.mu.Lock()
+		p.state = StateActive
+		p.activeSince = time.Now()
+		p.lastErr = ""
+		p.call = call
+		p.batcher = batcher
+		p.mu.Unlock()
+
+		// Send FrameHello with clusterID so VPS binds all pairs from this device to the same mux.Engine!
+		var helloPayload [8]byte
+		binary.BigEndian.PutUint64(helloPayload[:], pm.clusterID)
+		batcher.Enqueue(proto.Frame{
+			Type:     proto.FrameHello,
+			StreamID: 0,
+			Payload:  helloPayload[:],
+		})
+		_ = pm.engine.Ping(p.ID)
+
+		pm.readyOnce.Do(func() { close(pm.firstReady) })
+		pm.logf("[POOL] ✅ %s ACTIVE (DC%d)", p.ID, p.Client.DCID)
+
+		// Run batcher until call drops, lifetime rotation triggers, or SendSignaling hits an error.
+		callCtx, cancelCall := context.WithCancel(ctx)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- batcher.Run(callCtx)
+		}()
+
+		var rotTimer <-chan time.Time
+		if pm.opts.Tuning.CallMaxLifetimeSec > 0 {
+			// Stagger rotation slightly so multiple pairs never rotate at the exact same second
+			jitter := time.Duration(len(p.ID)*7) * time.Second
+			t := time.NewTimer(time.Duration(pm.opts.Tuning.CallMaxLifetimeSec)*time.Second + jitter)
+			rotTimer = t.C
+			defer t.Stop()
+		}
+
+		var runErr error
+		select {
+		case <-ctx.Done():
+			cancelCall()
+			_ = call.Discard(context.Background())
+			return
+		case <-call.Done():
+			runErr = errors.New("call discarded by server/peer")
+		case <-rotTimer:
+			pm.logf("[POOL] 🔄 %s: плановая ротация звонка через phone.discardCall", p.ID)
+			runErr = nil
+		case bErr := <-errCh:
+			runErr = bErr
+		}
+		cancelCall()
+
+		// Mark pair non-active BEFORE draining batcher so new writes go elsewhere
+		p.mu.Lock()
+		p.state = StateRedialing
+		p.batcher = nil
+		p.call = nil
+		p.mu.Unlock()
+
+		// Cleanly hang up via phone.discardCall
+		_ = call.Discard(context.Background())
+
+		// Re-route any unsent frames from this pair's batcher onto another ACTIVE pair!
+		unsent := batcher.DrainRemaining()
+		if len(unsent) > 0 {
+			go func(frames []proto.Frame) {
+				for _, f := range frames {
+					if f.Type == proto.FrameHello {
+						continue
+					}
+					_, _ = pm.SendFrame("", f)
+				}
+			}(unsent)
+		}
+
+		if runErr != nil {
+			if pm.handlePairError(p, runErr) {
+				return
+			}
+			// If a healthy standby pair exists, yield immediately so standby promotes with zero delay!
+			if pm.hasIdleReserve() {
+				p.mu.Lock()
+				p.state = StateInit
+				p.lastErr = runErr.Error()
+				p.mu.Unlock()
+				return
+			}
+			pm.logf("[POOL] %s: обрыв звонка (%v), автоперезвон...", p.ID, runErr)
+		}
+	}
+}
+
+func (pm *PoolManager) hasIdleReserve() bool {
+	for _, p := range pm.pairs {
+		p.mu.RLock()
+		idle := p.state == StateInit && !p.workerRunning
+		p.mu.RUnlock()
+		if idle {
+			return true
+		}
+	}
+	return false
+}
+
+// handlePairError transitions p to COOLDOWN or DEAD if applicable and wakes supervisor to promote a reserve pair.
+func (pm *PoolManager) handlePairError(p *AccountPair, err error) bool {
+	kind, waitDur := tgtransport.ClassifyError(err)
+	switch kind {
+	case tgtransport.ErrFloodWait:
+		if waitDur <= 0 {
+			waitDur = 30 * time.Second
+		}
+		p.mu.Lock()
+		p.state = StateCooldown
+		p.cooldownUntil = time.Now().Add(waitDur)
+		p.lastErr = fmt.Sprintf("FLOOD_WAIT_%d", int(waitDur.Seconds()))
+		p.mu.Unlock()
+		pm.logf("[POOL] ⏳ %s получил FLOOD_WAIT на %v -> статус COOLDOWN, активируем резерв!", p.ID, waitDur)
+		pm.wakeSupervisor()
+		return true
+
+	case tgtransport.ErrAccountDead:
+		p.mu.Lock()
+		p.state = StateDead
+		p.lastErr = err.Error()
+		p.mu.Unlock()
+		pm.logf("[POOL] ☠️ %s заблокирован/недействителен (%v) -> статус DEAD, активируем резерв!", p.ID, err)
+		pm.wakeSupervisor()
+		return true
+
+	default:
+		return false
+	}
+}
+
+func (pm *PoolManager) pingKeepaliveLoop() {
+	defer pm.wg.Done()
+	ticker := time.NewTicker(8 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-pm.ctx.Done():
+			return
+		case <-ticker.C:
+			for _, p := range pm.activePairs() {
+				_ = pm.engine.Ping(p.ID)
+			}
+		}
+	}
+}
+
+func (pm *PoolManager) handleHybridFileRef(pairID string, ref proto.FileRefPayload) {
+	p := pm.findPair(pairID)
+	var api *tg.Client
+	if p != nil {
+		p.mu.RLock()
+		if p.call != nil {
+			api = p.call.API()
+		}
+		p.mu.RUnlock()
+	}
+	if api == nil {
+		for _, ap := range pm.activePairs() {
+			ap.mu.RLock()
+			if ap.call != nil {
+				api = ap.call.API()
+			}
+			ap.mu.RUnlock()
+			if api != nil {
+				break
+			}
+		}
+	}
+	if api == nil {
+		return
+	}
+
+	dctx, cancel := context.WithTimeout(pm.ctx, 45*time.Second)
+	defer cancel()
+	cipherBlob, err := tgtransport.DownloadHybridBlock(dctx, api, ref)
+	if err != nil {
+		pm.logf("[HYBRID] upload.getFile failed (doc=%d): %v", ref.DocID, err)
+		return
+	}
+	plainBatch, err := pm.box.OpenFileBlock(cipherBlob, ref.Nonce)
+	if err != nil {
+		pm.logf("[HYBRID] OpenFileBlock auth failed: %v", err)
+		return
+	}
+	_ = pm.engine.HandleBatch(pairID, plainBatch)
+}
+
+// Snapshot returns live counts (Active, Standby, Cooldown, Dead), proxy status, RTT, and byte counters.
+func (pm *PoolManager) Snapshot() Snapshot {
+	now := time.Now()
+	snap := Snapshot{
+		Total:       len(pm.pairs),
+		TunnelRTTMs: pm.engine.LastRTTMillis.Load(),
+		BytesTx:     pm.engine.BytesTx.Load(),
+		BytesRx:     pm.engine.BytesRx.Load(),
+		Pairs:       make([]PairStatusSnapshot, 0, len(pm.pairs)),
+	}
+	if pm.opts.ProxyMgr != nil {
+		if cur, ok := pm.opts.ProxyMgr.Current(); ok {
+			snap.ActiveProxy = fmt.Sprintf("%s (%s)", cur.Addr(), cur.ModeLabel())
+			snap.ProxyRTTMs = pm.opts.ProxyMgr.CurrentRTTMillis()
+		}
+	}
+
+	for _, p := range pm.pairs {
+		p.mu.RLock()
+		st := p.state
+		cdRem := 0
+		if st == StateCooldown && p.cooldownUntil.After(now) {
+			cdRem = int(p.cooldownUntil.Sub(now).Seconds()) + 1
+		}
+		actDur := 0
+		if st == StateActive && !p.activeSince.IsZero() {
+			actDur = int(now.Sub(p.activeSince).Seconds())
+		}
+		lastErr := p.lastErr
+		p.mu.RUnlock()
+
+		switch st {
+		case StateActive:
+			snap.Active++
+		case StateCalling, StateRedialing:
+			snap.Calling++
+			snap.Standby++
+		case StateInit:
+			snap.Standby++
+		case StateCooldown:
+			snap.Cooldown++
+		case StateDead:
+			snap.Dead++
+		}
+
+		snap.Pairs = append(snap.Pairs, PairStatusSnapshot{
+			ID:                   p.ID,
+			ClientUserID:         p.Client.UserID,
+			ClientUsername:       p.Client.Username,
+			ServerUserID:         p.Server.UserID,
+			ServerUsername:       p.Server.Username,
+			DCID:                 p.Client.DCID,
+			SameDC:               p.SameDC,
+			State:                st,
+			CooldownRemainingSec: cdRem,
+			ActiveDurationSec:    actDur,
+			ActiveStreams:        pm.engine.ActivePairLoad(p.ID),
+			LastError:            lastErr,
+		})
+	}
+	return snap
+}
+
+func (pm *PoolManager) logf(format string, args ...interface{}) {
+	if pm.opts.Logger != nil {
+		pm.opts.Logger.Printf(format, args...)
+	} else {
+		log.Printf(format, args...)
+	}
+}
+
+// ─── Production MTProto Node Dialer ───
+
+type liveCallHandle struct {
+	sess *tgtransport.CallSession
+	api  *tg.Client
+}
+
+func (h *liveCallHandle) SendSignaling(ctx context.Context, data []byte) error {
+	return h.sess.SendSignaling(ctx, data)
+}
+func (h *liveCallHandle) Discard(ctx context.Context) error { return h.sess.Discard(ctx) }
+func (h *liveCallHandle) Done() <-chan struct{}             { return h.sess.Done() }
+func (h *liveCallHandle) API() *tg.Client                   { return h.api }
+func (h *liveCallHandle) UploadHybridBlock(ctx context.Context, cipherBlob []byte, nonce [12]byte) (proto.FileRefPayload, error) {
+	return h.sess.UploadHybridBlock(ctx, cipherBlob, nonce)
+}
+
+type liveNodeHolder struct {
+	node   *tgtransport.AccountNode
+	cancel context.CancelFunc
+	errCh  chan error
+}
+
+type liveTGNodeDialer struct {
+	pm    *PoolManager
+	mu    sync.Mutex
+	nodes map[string]*liveNodeHolder
+}
+
+func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair) (*tgtransport.AccountNode, error) {
+	d.mu.Lock()
+	if h, ok := d.nodes[pair.ID]; ok {
+		select {
+		case err := <-h.errCh:
+			// Node exited previously -> recreate
+			h.cancel()
+			delete(d.nodes, pair.ID)
+			if err != nil {
+				kind, _ := tgtransport.ClassifyError(err)
+				if kind == tgtransport.ErrAccountDead || kind == tgtransport.ErrFloodWait {
+					d.mu.Unlock()
+					return nil, err
+				}
+			}
+		default:
+			node := h.node
+			d.mu.Unlock()
+			select {
+			case <-node.Ready():
+				return node, nil
+			case err := <-h.errCh:
+				return nil, err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+
+	var resolver dcs.Resolver
+	if d.pm.opts.ProxyMgr != nil {
+		resolver = d.pm.opts.ProxyMgr.DynamicResolver(nil)
+	}
+	node, err := tgtransport.NewAccountNode(tgtransport.NodeOptions{
+		Account:         pair.Client,
+		PersistSession:  d.pm.opts.PersistSessions,
+		FallbackAPIID:   d.pm.opts.APIID,
+		FallbackAPIHash: d.pm.opts.APIHash,
+		Resolver:        resolver,
+		Logger:          d.pm.opts.Logger,
+	})
+	if err != nil {
+		d.mu.Unlock()
+		return nil, err
+	}
+
+	nctx, ncancel := context.WithCancel(d.pm.ctx)
+	h := &liveNodeHolder{
+		node:   node,
+		cancel: ncancel,
+		errCh:  make(chan error, 1),
+	}
+	d.nodes[pair.ID] = h
+	d.mu.Unlock()
+
+	go func() {
+		h.errCh <- node.Run(nctx)
+	}()
+
+	select {
+	case <-node.Ready():
+		// Refresh Client metadata (UserID, DCID)
+		acc := node.Account()
+		pair.mu.Lock()
+		if acc.UserID != 0 {
+			pair.Client.UserID = acc.UserID
+		}
+		if acc.DCID != 0 {
+			pair.Client.DCID = acc.DCID
+		}
+		pair.mu.Unlock()
+		return node, nil
+	case err := <-h.errCh:
+		d.mu.Lock()
+		delete(d.nodes, pair.ID)
+		d.mu.Unlock()
+		if err == nil {
+			err = errors.New("MTProto client stopped unexpectedly")
+		}
+		return nil, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (d *liveTGNodeDialer) DialPair(ctx context.Context, pair *AccountPair, onSignaling func(data []byte)) (CallHandle, error) {
+	node, err := d.getOrStartNode(ctx, pair)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := node.DialCall(ctx, pair.Server, onSignaling)
+	if err != nil {
+		return nil, err
+	}
+	return &liveCallHandle{sess: sess, api: node.API()}, nil
+}
+
+func (d *liveTGNodeDialer) closeAll() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k, h := range d.nodes {
+		h.cancel()
+		delete(d.nodes, k)
+	}
+}
+
+// ─── Server-Side Multi-Account Farm (ServerPool) ───
+
+// ServerPoolOptions configures the VPS server daemon account pool.
+type ServerPoolOptions struct {
+	PSK              string
+	APIID            int
+	APIHash          string
+	Sessions         []tgsession.AccountSession
+	AllowedClientIDs []int64
+	Tuning           tgsession.PoolTuning
+	ProxyLink        string
+	Logger           *log.Logger
+}
+
+type serverCluster struct {
+	id       uint64
+	engine   *mux.Engine
+	mu       sync.RWMutex
+	pairs    map[string]*serverCallSlot
+	rr       atomic.Uint64
+	lastSeen atomic.Int64
+}
+
+type serverCallSlot struct {
+	id      string
+	call    *tgtransport.CallSession
+	batcher *mux.Batcher
+	cancel  context.CancelFunc
+}
+
+func (sc *serverCluster) SelectPair() (string, int, error) {
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	if len(sc.pairs) == 0 {
+		return "", 0, ErrNoActivePairs
+	}
+	ids := make([]string, 0, len(sc.pairs))
+	for id := range sc.pairs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	pick := ids[int(sc.rr.Add(1)%uint64(len(ids)))]
+	slot := sc.pairs[pick]
+	return pick, slot.batcher.MaxPlainFramePayload(), nil
+}
+
+func (sc *serverCluster) SendFrame(pairID string, f proto.Frame) (string, error) {
+	sc.mu.RLock()
+	if slot, ok := sc.pairs[pairID]; ok {
+		sc.mu.RUnlock()
+		slot.batcher.Enqueue(f)
+		return pairID, nil
+	}
+	var fallback *serverCallSlot
+	for _, slot := range sc.pairs {
+		fallback = slot
+		break
+	}
+	sc.mu.RUnlock()
+
+	if fallback == nil {
+		return "", ErrNoActivePairs
+	}
+	fallback.batcher.Enqueue(f)
+	return fallback.id, nil
+}
+
+// ServerPool manages all server-side Telegram sessions and routes incoming client calls into per-device mux clusters.
+type ServerPool struct {
+	opts     ServerPoolOptions
+	box      *crypto.Box
+	resolver dcs.Resolver
+
+	mu       sync.Mutex
+	clusters map[uint64]*serverCluster
+	nodes    []*tgtransport.AccountNode
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewServerPool initializes the server-side account pool.
+func NewServerPool(parentCtx context.Context, opts ServerPoolOptions) (*ServerPool, error) {
+	opts.Tuning.Normalize()
+	box, err := crypto.NewBox(opts.PSK, 16)
+	if err != nil {
+		return nil, err
+	}
+	var resolver dcs.Resolver
+	if opts.ProxyLink != "" {
+		pcfg, err := mtproxy.ParseLink(opts.ProxyLink)
+		if err != nil {
+			return nil, err
+		}
+		resolver, err = pcfg.Resolver(nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	sp := &ServerPool{
+		opts:     opts,
+		box:      box,
+		resolver: resolver,
+		clusters: make(map[uint64]*serverCluster),
+		ctx:      ctx,
+		cancel:   cancel,
+	}
+	return sp, nil
+}
+
+// Run starts all configured server Telegram sessions and supervises them with automatic FLOOD_WAIT backoff.
+func (sp *ServerPool) Run() error {
+	if len(sp.opts.Sessions) == 0 {
+		sp.logf("[SERVER] ⚠️ В конфиге пока 0 серверных сессий — демон запущен в режиме ожидания добавления аккаунтов.")
+		<-sp.ctx.Done()
+		return sp.ctx.Err()
+	}
+
+	allowMap := make(map[int64]bool, len(sp.opts.AllowedClientIDs))
+	for _, id := range sp.opts.AllowedClientIDs {
+		if id != 0 {
+			allowMap[id] = true
+		}
+	}
+
+	sp.wg.Add(1)
+	go sp.gcIdleClustersLoop()
+
+	for i := range sp.opts.Sessions {
+		acc := sp.opts.Sessions[i]
+		sp.wg.Add(1)
+		go sp.superviseServerAccount(i+1, acc, allowMap)
+	}
+
+	<-sp.ctx.Done()
+	sp.closeAllClusters()
+	sp.wg.Wait()
+	return sp.ctx.Err()
+}
+
+// Close shuts down the ServerPool cleanly, discarding active calls.
+func (sp *ServerPool) Close() {
+	sp.cancel()
+}
+
+func (sp *ServerPool) superviseServerAccount(idx int, acc tgsession.AccountSession, allowMap map[int64]bool) {
+	defer sp.wg.Done()
+	backoff := 2 * time.Second
+
+	for sp.ctx.Err() == nil {
+		node, err := tgtransport.NewAccountNode(tgtransport.NodeOptions{
+			Account:          acc,
+			PersistSession:   acc.FilePath() != "",
+			FallbackAPIID:    sp.opts.APIID,
+			FallbackAPIHash:  sp.opts.APIHash,
+			Resolver:         sp.resolver,
+			AllowedClientIDs: allowMap,
+			OnIncomingCall:   sp.handleIncomingCall,
+			Logger:           sp.opts.Logger,
+		})
+		if err != nil {
+			sp.logf("[SERVER] Аккаунт #%d (%s) init error: %v", idx, acc.Name, err)
+			return
+		}
+
+		go func() {
+			select {
+			case <-node.Ready():
+				a := node.Account()
+				sp.logf("[SERVER] ✅ Серверный аккаунт #%d готов к приёму звонков: user_id=%d | DC%d | @%s",
+					idx, a.UserID, a.DCID, a.Username)
+			case <-sp.ctx.Done():
+			}
+		}()
+
+		err = node.Run(sp.ctx)
+		if sp.ctx.Err() != nil {
+			return
+		}
+
+		kind, wait := tgtransport.ClassifyError(err)
+		switch kind {
+		case tgtransport.ErrAccountDead:
+			sp.logf("[SERVER] ☠️ Серверный аккаунт #%d (%s) DEAD: %v — выведен из пула", idx, acc.Name, err)
+			return
+		case tgtransport.ErrFloodWait:
+			if wait < 5*time.Second {
+				wait = 30 * time.Second
+			}
+			sp.logf("[SERVER] ⏳ Серверный аккаунт #%d FLOOD_WAIT на %v...", idx, wait)
+			select {
+			case <-sp.ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		default:
+			sp.logf("[SERVER] 🔄 Серверный аккаунт #%d переподключение через %v (%v)", idx, backoff, err)
+			select {
+			case <-sp.ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+		}
+	}
+}
+
+func (sp *ServerPool) handleIncomingCall(call *tgtransport.CallSession, setHandler func(onData func([]byte))) {
+	slotID := fmt.Sprintf("call-%d", call.CallID)
+	sctx, scancel := context.WithCancel(sp.ctx)
+
+	batcher := mux.NewBatcher(mux.BatcherConfig{
+		BatchInterval:        time.Duration(sp.opts.Tuning.BatchIntervalMs) * time.Millisecond,
+		MaxChunkBytes:        sp.opts.Tuning.MaxChunkBytes,
+		MaxPPS:               sp.opts.Tuning.MaxPPS,
+		Box:                  sp.box,
+		HybridEnabled:        sp.opts.Tuning.HybridFileDownlink,
+		HybridThresholdBytes: sp.opts.Tuning.HybridThresholdBytes,
+		HybridUpload: func(uctx context.Context, cipherBlob []byte, nonce [12]byte) (proto.FileRefPayload, error) {
+			return call.UploadHybridBlock(uctx, cipherBlob, nonce)
+		},
+		SendSignaling: func(wctx context.Context, pkt []byte) error {
+			return call.SendSignaling(wctx, pkt)
+		},
+	})
+
+	slot := &serverCallSlot{
+		id:      slotID,
+		call:    call,
+		batcher: batcher,
+		cancel:  scancel,
+	}
+
+	var boundCluster atomic.Pointer[serverCluster]
+	// Fallback cluster ID = PeerUserID until FrameHello arrives
+	defaultClusterID := uint64(call.PeerUserID)
+
+	setHandler(func(wire []byte) {
+		plain, err := sp.box.OpenPacket(wire)
+		if err != nil {
+			return
+		}
+		frames, err := proto.DecodeBatch(plain)
+		if err != nil {
+			return
+		}
+
+		var regular []proto.Frame
+		for _, f := range frames {
+			if f.Type == proto.FrameHello && len(f.Payload) >= 8 {
+				cid := binary.BigEndian.Uint64(f.Payload[:8])
+				if cid != 0 {
+					cl := sp.attachSlotToCluster(cid, slot, boundCluster.Load())
+					boundCluster.Store(cl)
+				}
+				continue
+			}
+			regular = append(regular, f)
+		}
+
+		cl := boundCluster.Load()
+		if cl == nil {
+			cl = sp.attachSlotToCluster(defaultClusterID, slot, nil)
+			boundCluster.Store(cl)
+		}
+		cl.lastSeen.Store(time.Now().UnixNano())
+		if len(regular) > 0 {
+			cl.engine.HandleFrames(slotID, regular)
+		}
+	})
+
+	go func() {
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- batcher.Run(sctx)
+		}()
+
+		select {
+		case <-sp.ctx.Done():
+		case <-call.Done():
+		case <-errCh:
+		}
+		scancel()
+		_ = call.Discard(context.Background())
+
+		if cl := boundCluster.Load(); cl != nil {
+			cl.mu.Lock()
+			delete(cl.pairs, slotID)
+			cl.mu.Unlock()
+		}
+		sp.logf("[SERVER] Звонок %s (client=%d) завершён", slotID, call.PeerUserID)
+	}()
+}
+
+func (sp *ServerPool) attachSlotToCluster(clusterID uint64, slot *serverCallSlot, prev *serverCluster) *serverCluster {
+	if prev != nil && prev.id == clusterID {
+		return prev
+	}
+	if prev != nil {
+		prev.mu.Lock()
+		delete(prev.pairs, slot.id)
+		prev.mu.Unlock()
+	}
+
+	sp.mu.Lock()
+	cl, ok := sp.clusters[clusterID]
+	if !ok {
+		maxPlain := sp.opts.Tuning.MaxChunkBytes - sp.box.Overhead() - proto.FrameHeaderSize - 16
+		if maxPlain < 512 {
+			maxPlain = 512
+		}
+		cl = &serverCluster{
+			id:    clusterID,
+			pairs: make(map[string]*serverCallSlot),
+		}
+		cl.engine = mux.NewEngine(sp.ctx, mux.Config{
+			IsServer:          true,
+			Carrier:           cl,
+			StreamWindowBytes: sp.opts.Tuning.StreamWindowBytes,
+			MaxDataPayload:    maxPlain,
+			Logger:            sp.opts.Logger,
+		})
+		sp.clusters[clusterID] = cl
+	}
+	sp.mu.Unlock()
+
+	cl.mu.Lock()
+	cl.pairs[slot.id] = slot
+	cl.lastSeen.Store(time.Now().UnixNano())
+	cl.mu.Unlock()
+	return cl
+}
+
+func (sp *ServerPool) gcIdleClustersLoop() {
+	defer sp.wg.Done()
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sp.ctx.Done():
+			return
+		case <-ticker.C:
+			cutoff := time.Now().Add(-5 * time.Minute).UnixNano()
+			var stale []*serverCluster
+			sp.mu.Lock()
+			for id, cl := range sp.clusters {
+				cl.mu.RLock()
+				empty := len(cl.pairs) == 0
+				cl.mu.RUnlock()
+				if empty && cl.lastSeen.Load() < cutoff {
+					stale = append(stale, cl)
+					delete(sp.clusters, id)
+				}
+			}
+			sp.mu.Unlock()
+			for _, cl := range stale {
+				_ = cl.engine.Close()
+			}
+		}
+	}
+}
+
+func (sp *ServerPool) closeAllClusters() {
+	sp.mu.Lock()
+	list := make([]*serverCluster, 0, len(sp.clusters))
+	for _, cl := range sp.clusters {
+		list = append(list, cl)
+	}
+	sp.clusters = make(map[uint64]*serverCluster)
+	sp.mu.Unlock()
+
+	for _, cl := range list {
+		cl.mu.Lock()
+		for _, slot := range cl.pairs {
+			slot.cancel()
+			_ = slot.call.Discard(context.Background())
+		}
+		cl.pairs = make(map[string]*serverCallSlot)
+		cl.mu.Unlock()
+		_ = cl.engine.Close()
+	}
+}
+
+func (sp *ServerPool) logf(format string, args ...interface{}) {
+	if sp.opts.Logger != nil {
+		sp.opts.Logger.Printf(format, args...)
+	} else {
+		log.Printf(format, args...)
+	}
+}

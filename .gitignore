@@ -1,0 +1,44 @@
+# Compiled binaries & build artifacts
+bin/
+*.apk
+*.aab
+*.so
+*.gz
+*.gz.bin
+*.tar
+*.zip
+
+# Secrets, signing keys, Telegram sessions & local configs
+*.jks
+*.keystore
+*.pem
+*.key
+*.p12
+server.json
+runtime_config.json
+client-bundle.json
+*session*.json
+sessions/
+client_sessions/
+keystore.password
+
+# Android / Gradle build outputs & local environment
+android/local.properties
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/app/release/
+android/app/src/main/jniLibs/
+android/app/src/main/assets/tgcall-server-*
+android/app/src/main/assets/tgcall-src.*
+
+# OS / IDE / temp files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.log
+*.tmp
+.vscode/
+.idea/

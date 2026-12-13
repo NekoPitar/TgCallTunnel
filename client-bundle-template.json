@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "psk": "REPLACE_WITH_64_HEX_CHAR_PSK_FROM_YOUR_SERVER",
+  "proxies": [
+    "https://t.me/proxy?server=proxy.example.com&port=443&secret=ee00112233445566778899aabbccddeeff70726f78792e6578616d706c652e636f6d"
+  ],
+  "server_peers": [],
+  "tuning": {
+    "active_pairs": 2,
+    "batch_interval_ms": 25,
+    "max_chunk_bytes": 8192,
+    "max_pps": 12,
+    "stream_window_bytes": 262144,
+    "hybrid_file_downlink": false,
+    "hybrid_threshold_bytes": 98304,
+    "call_max_lifetime_sec": 1800
+  }
+}
