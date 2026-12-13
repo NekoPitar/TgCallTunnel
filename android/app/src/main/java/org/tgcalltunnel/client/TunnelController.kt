@@ -497,4 +497,70 @@ object TunnelController {
                 }
             }
         }
+
+    /**
+     * Runs libtgcallclient.so -sync-contacts over the active MTProxy so every client account adds
+     * all server peers and all other client accounts to its Telegram contacts.
+     */
+    suspend fun syncClientContactsLocal(context: Context): Result<String> = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        AppRepository.ensureLoaded(app)
+        val cfg = AppRepository.config.value
+        if (cfg.clientSessions.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("Нет клиентских аккаунтов для синхронизации контактов."))
+        }
+        if (cfg.serverPeers.isEmpty() && cfg.clientSessions.size < 2) {
+            return@withContext Result.failure(IllegalStateException("Добавьте хотя бы один серверный аккаунт или второй клиентский аккаунт."))
+        }
+        if (AppRepository.stats.value.status != "DISCONNECTED") {
+            return@withContext Result.failure(IllegalStateException("Сначала отключите VPN-туннель перед синхронизацией контактов."))
+        }
+
+        runCatching {
+            val rtFile = AppRepository.writeRuntimeConfigFile(app, null)
+            val bin = resolveNativeBinary(app)
+            val cmd = mutableListOf(
+                bin.absolutePath,
+                "-sync-contacts",
+                "-config",
+                rtFile.absolutePath
+            )
+            if (cfg.apiId != 0) {
+                cmd.add("-api-id")
+                cmd.add(cfg.apiId.toString())
+            }
+            if (cfg.apiHash.isNotBlank()) {
+                cmd.add("-api-hash")
+                cmd.add(cfg.apiHash)
+            }
+
+            AppRepository.appendLog("[CONTACTS] Синхронизация контактов с клиентских аккаунтов (${cfg.clientSessions.size})...")
+            val proc = ProcessBuilder(cmd)
+                .directory(app.cacheDir)
+                .redirectErrorStream(true)
+                .start()
+
+            var added = 0
+            var already = 0
+            var errors = 0
+            BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { reader ->
+                var line = reader.readLine()
+                while (line != null) {
+                    if (line.startsWith("EVENT|CONTACT_SYNC_DONE|")) {
+                        runCatching {
+                            val obj = JSONObject(line.removePrefix("EVENT|CONTACT_SYNC_DONE|"))
+                            added = obj.optInt("added", 0)
+                            already = obj.optInt("already", 0)
+                            errors = obj.optInt("errors", 0)
+                        }
+                    } else if (!line.startsWith("EVENT|") && line.isNotBlank()) {
+                        AppRepository.appendLog(line)
+                    }
+                    line = reader.readLine()
+                }
+            }
+            proc.waitFor(120, TimeUnit.SECONDS)
+            "Клиенты: добавлено=$added, уже в контактах=$already" + if (errors > 0) ", ошибок=$errors" else ""
+        }
+    }
 }

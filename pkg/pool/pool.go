@@ -697,6 +697,19 @@ func (pm *PoolManager) handlePairError(p *AccountPair, err error) bool {
 		pm.wakeSupervisor()
 		return true
 
+	case tgtransport.ErrPeerFlood:
+		if waitDur <= 0 {
+			waitDur = 2 * time.Minute
+		}
+		p.mu.Lock()
+		p.state = StateCooldown
+		p.cooldownUntil = time.Now().Add(waitDur)
+		p.lastErr = "PEER_FLOOD: спамблок Telegram — нажмите «Подружить все аккаунты» или смените аккаунт"
+		p.mu.Unlock()
+		pm.logf("[POOL] ⏳ %s: спамблок Telegram (PEER_FLOOD) -> пауза %v, активируем резерв! Нажмите «Подружить все аккаунты» (взаимные контакты) или добавьте другой аккаунт.", p.ID, waitDur)
+		pm.wakeSupervisor()
+		return true
+
 	case tgtransport.ErrAccountDead:
 		p.mu.Lock()
 		p.state = StateDead
@@ -1026,6 +1039,7 @@ type ServerPoolOptions struct {
 	APIID            int
 	APIHash          string
 	Sessions         []tgsession.AccountSession
+	KnownClientPeers []tgsession.ServerPeer
 	AllowedClientIDs []int64
 	Tuning           tgsession.PoolTuning
 	ProxyLink        string
@@ -1192,6 +1206,7 @@ func (sp *ServerPool) superviseServerAccount(idx int, acc tgsession.AccountSessi
 				a := node.Account()
 				sp.logf("[SERVER] ✅ Серверный аккаунт #%d готов к приёму звонков: user_id=%d | DC%d | @%s",
 					idx, a.UserID, a.DCID, a.Username)
+				sp.syncServerAccountContacts(node, a)
 			case <-sp.ctx.Done():
 			}
 		}()
@@ -1227,6 +1242,78 @@ func (sp *ServerPool) superviseServerAccount(idx int, acc tgsession.AccountSessi
 				backoff *= 2
 			}
 		}
+	}
+}
+
+func (sp *ServerPool) syncServerAccountContacts(node *tgtransport.AccountNode, self tgsession.AccountSession) {
+	type targetEntry struct {
+		peer       tgsession.ServerPeer
+		openDialog bool
+	}
+	var targets []targetEntry
+	seen := make(map[string]bool)
+	addTarget := func(p tgsession.ServerPeer, openDialog bool) {
+		if self.UserID != 0 && p.UserID == self.UserID {
+			return
+		}
+		if p.UserID == 0 && strings.TrimSpace(p.Username) == "" && strings.TrimSpace(p.Phone) == "" {
+			return
+		}
+		key := fmt.Sprintf("u:%d|n:%s|p:%s", p.UserID, strings.ToLower(strings.TrimPrefix(p.Username, "@")), strings.TrimPrefix(p.Phone, "+"))
+		if p.UserID != 0 {
+			key = fmt.Sprintf("id:%d", p.UserID)
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		targets = append(targets, targetEntry{peer: p, openDialog: openDialog})
+	}
+
+	// 1. Add all other server accounts to contacts
+	for _, s := range sp.opts.Sessions {
+		addTarget(tgsession.ServerPeer{
+			Name:     s.Name,
+			UserID:   s.UserID,
+			Username: s.Username,
+			Phone:    s.Phone,
+			DCID:     s.DCID,
+		}, false)
+	}
+	// 2. Add all registered client accounts to contacts (+ open silent dialog if empty to lift client PEER_FLOOD!)
+	for _, cp := range sp.opts.KnownClientPeers {
+		addTarget(cp, true)
+	}
+
+	if len(targets) == 0 {
+		return
+	}
+
+	addedCount := 0
+	for i, t := range targets {
+		if sp.ctx.Err() != nil {
+			return
+		}
+		if i > 0 {
+			select {
+			case <-sp.ctx.Done():
+				return
+			case <-time.After(1200 * time.Millisecond):
+			}
+		}
+		cctx, cancel := context.WithTimeout(sp.ctx, 15*time.Second)
+		res := tgtransport.EnsurePeerContact(cctx, node.API(), self.UserID, t.peer, t.openDialog)
+		cancel()
+		if res.Error != "" {
+			sp.logf("[CONTACTS] ⚠️ Сервер %s -> %s: %s", self.Name, res.TargetLabel, res.Error)
+		} else if res.Added || res.DialogOpened {
+			addedCount++
+			sp.logf("[CONTACTS] ✅ Сервер %s <-> %s (added=%v, mutual=%v, dialog=%v)",
+				self.Name, res.TargetLabel, res.Added, res.Mutual, res.DialogOpened)
+		}
+	}
+	if addedCount > 0 {
+		sp.logf("[CONTACTS] Сервер %s: синхронизировано контактов: %d/%d", self.Name, addedCount, len(targets))
 	}
 }
 

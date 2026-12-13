@@ -55,7 +55,7 @@ flowchart LR
    - Нажмите **«Добавить VPS»** и укажите IP/домен, SSH-порт (`22`), логин (`root`) и пароль/SSH-ключ.
    - Нажмите **«Установить / Обновить сервер»** — приложение само развернёт `tgcall-server` на VPS, сгенерирует `PSK`, запустит `systemd`-сервис и синхронизирует настройки.
    - Нажмите **«+ Войти в серверный аккаунт»**, введите `API ID` / `API Hash` (получаются один раз на [my.telegram.org](https://my.telegram.org)), номер телефона и код из Telegram/SMS (серверному аккаунту рекомендуется иметь `@username` — приложение может создать его автоматически).
-5. **Вкладка «Аккаунты»:** нажмите **«+ Войти по номеру телефона»** (вход идёт прямо через выбранный MTProxy — работает даже под белым списком) и авторизуйте клиентский аккаунт (или импортируйте пачку `JSON / ZIP / Telethon`).
+5. **Вкладка «Аккаунты»:** нажмите **«+ Войти по номеру телефона»** (вход идёт прямо через выбранный MTProxy — работает даже под белым списком) и авторизуйте клиентский аккаунт (или импортируйте пачку `JSON / ZIP / Telethon`). Нажмите **«Подружить все аккаунты (взаимные контакты)»**, чтобы все серверные и клиентские аккаунты автоматически добавили друг друга в контакты (помогает избежать `PEER_FLOOD` и ограничений приватности звонков).
 6. **Вкладка «Главная»:** нажмите **«Подключить»**.
 
 ### Сборка из исходников
@@ -128,7 +128,7 @@ flowchart LR
    - Tap **Add VPS** and enter your Linux VPS IP/host, SSH port (`22`), user (`root`), and password or SSH private key.
    - Tap **Install / Update Server** — the app deploys `tgcall-server` via SSH/SFTP, generates a 256-bit PSK, starts the `systemd` service, and auto-syncs `PSK` and `server_peers`.
    - Tap **+ Sign in to Server Account**, enter your Telegram `API ID` / `API Hash` (obtain once at [my.telegram.org](https://my.telegram.org)), phone number, and verification code (setting a `@username` is recommended and can be auto-generated).
-5. **Accounts tab:** Tap **+ Sign in by Phone Number** (uses your selected MTProxy automatically) to add a client Telegram account, or batch-import `JSON / ZIP / Telethon StringSession` files.
+5. **Accounts tab:** Tap **+ Sign in by Phone Number** (uses your selected MTProxy automatically) to add a client Telegram account, or batch-import `JSON / ZIP / Telethon StringSession` files. Tap **Sync Mutual Contacts** so all server and client accounts automatically add each other to contacts (prevents `PEER_FLOOD` and call privacy blocks).
 6. **Home tab:** Tap **Connect**.
 
 ### Building from Source

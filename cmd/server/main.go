@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -30,16 +31,17 @@ const (
 
 // ServerConfig represents /etc/tgcalltunnel/server.json.
 type ServerConfig struct {
-	PSK               string               `json:"psk"`
-	APIID             int                  `json:"api_id,omitempty"`
-	APIHash           string               `json:"api_hash,omitempty"`
-	SessionsDir       string               `json:"sessions_dir"`
-	ClientSessionsDir string               `json:"client_sessions_dir"`
-	SessionFiles      []string             `json:"session_files"`
-	AllowedClientIDs  []int64              `json:"allowed_client_ids,omitempty"`
-	ServerProxy       string               `json:"server_proxy,omitempty"`
-	DefaultProxies    []string             `json:"default_proxies"`
-	Tuning            tgsession.PoolTuning `json:"tuning"`
+	PSK               string                 `json:"psk"`
+	APIID             int                    `json:"api_id,omitempty"`
+	APIHash           string                 `json:"api_hash,omitempty"`
+	SessionsDir       string                 `json:"sessions_dir"`
+	ClientSessionsDir string                 `json:"client_sessions_dir"`
+	SessionFiles      []string               `json:"session_files"`
+	KnownClientPeers  []tgsession.ServerPeer `json:"known_client_peers,omitempty"`
+	AllowedClientIDs  []int64                `json:"allowed_client_ids,omitempty"`
+	ServerProxy       string                 `json:"server_proxy,omitempty"`
+	DefaultProxies    []string               `json:"default_proxies"`
+	Tuning            tgsession.PoolTuning   `json:"tuning"`
 }
 
 // ServerAccountSummary describes a server Telegram session stored on the VPS for Android SSH management.
@@ -83,10 +85,12 @@ func main() {
 		cmdStatusJSON(args)
 	case "delete-session":
 		cmdDeleteSession(args)
+	case "register-peers":
+		cmdRegisterPeers(args)
 	case "auth":
 		cmdAuthSubcommand(args)
 	default:
-		fmt.Fprintf(os.Stderr, "Использование: tgcall-server [run|init-config|add-sessions|export-bundle|list|status-json|delete-session|auth] [флаги]\n")
+		fmt.Fprintf(os.Stderr, "Использование: tgcall-server [run|init-config|add-sessions|export-bundle|list|status-json|delete-session|register-peers|auth] [флаги]\n")
 		os.Exit(1)
 	}
 }
@@ -265,6 +269,89 @@ func cmdDeleteSession(args []string) {
 	fmt.Printf("DELETED_OK|%d\n", deleted)
 }
 
+func cmdRegisterPeers(args []string) {
+	fs := flag.NewFlagSet("register-peers", flag.ExitOnError)
+	cfgPath := fs.String("config", defaultConfigPath, "Путь к server.json")
+	peersFile := fs.String("peers-file", "", "JSON-файл со списком клиентских пиров (если пусто — читает stdin)")
+	_ = fs.Parse(args)
+
+	var raw []byte
+	var err error
+	if strings.TrimSpace(*peersFile) != "" {
+		raw, err = os.ReadFile(*peersFile)
+	} else {
+		raw, err = io.ReadAll(os.Stdin)
+	}
+	if err != nil {
+		log.Fatalf("[PEERS] Ошибка чтения списка пиров: %v", err)
+	}
+
+	var incoming []tgsession.ServerPeer
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		if err := json.Unmarshal(raw, &incoming); err != nil {
+			log.Fatalf("[PEERS] Некорректный JSON списка пиров: %v", err)
+		}
+	}
+
+	cfg, err := loadOrInitConfig(*cfgPath, true)
+	if err != nil {
+		log.Fatalf("[PEERS] Ошибка загрузки %s: %v", *cfgPath, err)
+	}
+
+	byKey := make(map[string]tgsession.ServerPeer)
+	peerKey := func(p tgsession.ServerPeer) string {
+		if p.UserID != 0 {
+			return fmt.Sprintf("id:%d", p.UserID)
+		}
+		if u := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Username), "@")); u != "" {
+			return "u:" + u
+		}
+		return "p:" + strings.TrimPrefix(strings.TrimSpace(p.Phone), "+")
+	}
+	for _, existing := range cfg.KnownClientPeers {
+		k := peerKey(existing)
+		if k != "p:" {
+			byKey[k] = existing
+		}
+	}
+	for _, p := range incoming {
+		p.Username = strings.TrimPrefix(strings.TrimSpace(p.Username), "@")
+		p.Phone = strings.TrimSpace(p.Phone)
+		if p.UserID == 0 && p.Username == "" && p.Phone == "" {
+			continue
+		}
+		k := peerKey(p)
+		if prev, ok := byKey[k]; ok {
+			if p.UserID == 0 {
+				p.UserID = prev.UserID
+			}
+			if p.Username == "" {
+				p.Username = prev.Username
+			}
+			if p.Phone == "" {
+				p.Phone = prev.Phone
+			}
+			if p.Name == "" {
+				p.Name = prev.Name
+			}
+			if p.DCID == 0 {
+				p.DCID = prev.DCID
+			}
+		}
+		byKey[k] = p
+	}
+
+	merged := make([]tgsession.ServerPeer, 0, len(byKey))
+	for _, v := range byKey {
+		merged = append(merged, v)
+	}
+	cfg.KnownClientPeers = merged
+	if err := saveConfig(*cfgPath, cfg); err != nil {
+		log.Fatalf("[PEERS] Ошибка сохранения %s: %v", *cfgPath, err)
+	}
+	fmt.Printf("PEERS_REGISTERED|%d\n", len(merged))
+}
+
 func loadOrInitConfig(path string, autoCreate bool) (*ServerConfig, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -434,11 +521,29 @@ func cmdRun(args []string) {
 		cfg.Tuning.HybridFileDownlink, cfg.Tuning.HybridThresholdBytes/1024)
 	log.Println("[SERVER] ══════════════════════════════════════════════════")
 
+	knownClients := append([]tgsession.ServerPeer{}, cfg.KnownClientPeers...)
+	if cfg.ClientSessionsDir != "" {
+		if clist, cerr := tgsession.LoadFromPath(ctx, cfg.ClientSessionsDir); cerr == nil {
+			for _, cs := range clist {
+				if cs.UserID != 0 || cs.Username != "" || cs.Phone != "" {
+					knownClients = append(knownClients, tgsession.ServerPeer{
+						Name:     cs.Name,
+						UserID:   cs.UserID,
+						Username: cs.Username,
+						Phone:    cs.Phone,
+						DCID:     cs.DCID,
+					})
+				}
+			}
+		}
+	}
+
 	srvPool, err := pool.NewServerPool(ctx, pool.ServerPoolOptions{
 		PSK:              cfg.PSK,
 		APIID:            cfg.APIID,
 		APIHash:          cfg.APIHash,
 		Sessions:         sessions,
+		KnownClientPeers: knownClients,
 		AllowedClientIDs: cfg.AllowedClientIDs,
 		Tuning:           cfg.Tuning,
 		ProxyLink:        cfg.ServerProxy,

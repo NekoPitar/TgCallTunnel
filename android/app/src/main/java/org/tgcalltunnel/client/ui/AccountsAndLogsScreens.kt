@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -107,6 +108,7 @@ fun AccountsConfigScreen() {
     val config by AppRepository.config.collectAsState()
     val sessionChecks by AppRepository.sessionChecks.collectAsState()
     val checkingSessions by AppRepository.checkingSessions.collectAsState()
+    val syncingContacts by AppRepository.syncingContacts.collectAsState()
     val servers by ServersStore.servers.collectAsState()
     val activeServerId by ServersStore.activeServerId.collectAsState()
     val activeVps = servers.find { it.id == activeServerId } ?: servers.firstOrNull()
@@ -319,6 +321,35 @@ fun AccountsConfigScreen() {
                         ) {
                             Icon(Icons.Default.ContentPaste, contentDescription = "Вставить")
                         }
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            scope.launch {
+                                DeployManager.syncAllMutualContacts(context, activeVps)
+                                    .onSuccess { msg ->
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                    }
+                                    .onFailure { e -> vpsUploadError = e.message }
+                            }
+                        },
+                        enabled = !syncingContacts && busyDeployAction == null &&
+                            (config.clientSessions.isNotEmpty() || config.serverPeers.isNotEmpty()),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (syncingContacts) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.GroupAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (syncingContacts) "Добавление взаимных контактов..."
+                            else "Подружить все аккаунты (взаимные контакты)",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
                     if (config.clientSessions.isEmpty()) {

@@ -190,6 +190,9 @@ object AppRepository {
     private val _checkingSessions = MutableStateFlow(false)
     val checkingSessions: StateFlow<Boolean> = _checkingSessions.asStateFlow()
 
+    private val _syncingContacts = MutableStateFlow(false)
+    val syncingContacts: StateFlow<Boolean> = _syncingContacts.asStateFlow()
+
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
@@ -241,6 +244,10 @@ object AppRepository {
 
     fun setCheckingSessions(busy: Boolean) {
         _checkingSessions.value = busy
+    }
+
+    fun setSyncingContacts(busy: Boolean) {
+        _syncingContacts.value = busy
     }
 
     fun recordSessionCheck(sessionId: String, state: SessionHealthState) {

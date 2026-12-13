@@ -561,4 +561,94 @@ object DeployManager {
             serverPeers = peers
         )
     }
+
+    /**
+     * Full mutual-contacts sync across ALL accounts:
+     * 1) Sends public metadata (user_id, username, phone) of local client accounts to the VPS via
+     *    `tgcall-server register-peers` and restarts `tgcall-server` so every server account adds all
+     *    client accounts (+ opens a silent dialog to lift PEER_FLOOD) and all other server accounts.
+     * 2) Runs `libtgcallclient.so -sync-contacts` through the active MTProxy so every client account
+     *    adds all server accounts and all other client accounts to its contacts.
+     */
+    suspend fun syncAllMutualContacts(context: Context, server: ManagedVpsServer?): Result<String> =
+        withContext(Dispatchers.IO) {
+            val app = context.applicationContext
+            AppRepository.ensureLoaded(app)
+            if (AppRepository.stats.value.status != "DISCONNECTED") {
+                return@withContext Result.failure(
+                    IllegalStateException("Сначала отключите VPN-туннель на вкладке «Главная», затем повторите синхронизацию контактов.")
+                )
+            }
+            if (AppRepository.syncingContacts.value) {
+                return@withContext Result.failure(IllegalStateException("Синхронизация контактов уже выполняется"))
+            }
+
+            AppRepository.setSyncingContacts(true)
+            _busyAction.value = "Синхронизация взаимных контактов..."
+            try {
+                val cfg = AppRepository.config.value
+                val summaryParts = mutableListOf<String>()
+
+                // Step 1: Register client peers on VPS & restart tgcall-server so server accounts add everyone!
+                if (server != null) {
+                    val peersArr = org.json.JSONArray()
+                    cfg.clientSessions.forEach { cs ->
+                        peersArr.put(
+                            JSONObject().apply {
+                                if (cs.name.isNotBlank()) put("name", cs.name)
+                                put("user_id", cs.userId)
+                                if (cs.username.isNotBlank()) put("username", cs.username.removePrefix("@"))
+                                if (cs.phone.isNotBlank()) put("phone", cs.phone)
+                                if (cs.dcId > 0) put("dc_id", cs.dcId)
+                            }
+                        )
+                    }
+                    val tmpPeers = File(app.cacheDir, "client_peers_${System.nanoTime()}.json")
+                    val remotePeers = "/tmp/tgcall_client_peers_${System.nanoTime()}.json"
+                    var sshSession: Session? = null
+                    try {
+                        tmpPeers.writeText(peersArr.toString())
+                        sshSession = openSshSession(server)
+                        uploadSftp(sshSession, tmpPeers, remotePeers)
+                        val cmd = "chmod 600 $remotePeers && " +
+                            "/usr/local/bin/tgcall-server register-peers -config /etc/tgcalltunnel/server.json -peers-file $remotePeers; " +
+                            "rc=\$?; rm -f $remotePeers; " +
+                            "if [ \$rc -eq 0 ]; then systemctl restart tgcall-server && sleep 2; fi; exit \$rc"
+                        val (exitCode, out) = execSshCommand(sshSession, server, cmd, timeoutMs = 45_000L)
+                        if (exitCode == 0) {
+                            queryAndApplyStatusWithSession(app, sshSession, server)
+                            summaryParts.add("VPS (${server.displayTitle}): серверные аккаунты добавляют клиентов и друг друга в контакты")
+                            AppRepository.appendLog("[CONTACTS] ✅ VPS ${server.host}: зарегистрированы клиентские аккаунты (${cfg.clientSessions.size}), tgcall-server запущен для взаимных контактов")
+                        } else {
+                            AppRepository.appendLog("[CONTACTS] ⚠️ VPS ${server.host}: register-peers код=$exitCode (${out.take(180).trim()}) — обновите сервер кнопкой «Установить / Обновить сервер»")
+                            summaryParts.add("VPS: требуется обновить сервер для автодобавления со стороны VPS")
+                        }
+                    } catch (e: Exception) {
+                        val reason = explainSshException(server.host, server.sshPort, e)
+                        AppRepository.appendLog("[CONTACTS] ⚠️ SSH к VPS недоступен (${e.message}) — выполняем клиентскую часть через MTProxy")
+                        summaryParts.add("VPS по SSH недоступен (белый список)")
+                    } finally {
+                        tmpPeers.delete()
+                        runCatching { sshSession?.disconnect() }
+                    }
+                }
+
+                // Step 2: Client accounts add all server accounts and each other via active MTProxy!
+                if (cfg.clientSessions.isNotEmpty()) {
+                    val localRes = TunnelController.syncClientContactsLocal(app)
+                    localRes.onSuccess { msg ->
+                        summaryParts.add(msg)
+                    }.onFailure { err ->
+                        summaryParts.add("Клиенты: ${err.message}")
+                    }
+                } else if (summaryParts.isEmpty()) {
+                    return@withContext Result.failure(IllegalStateException("Нет аккаунтов для добавления в контакты."))
+                }
+
+                Result.success(summaryParts.joinToString("\n"))
+            } finally {
+                _busyAction.value = null
+                AppRepository.setSyncingContacts(false)
+            }
+        }
 }

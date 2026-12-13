@@ -15,12 +15,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/dcs"
 
 	"tgcalltunnel/pkg/mtproxy"
 	"tgcalltunnel/pkg/pool"
 	"tgcalltunnel/pkg/tgauth"
 	"tgcalltunnel/pkg/tgsession"
+	"tgcalltunnel/pkg/tgtransport"
 	"tgcalltunnel/pkg/tun2socks"
 )
 
@@ -84,6 +86,7 @@ func main() {
 		proxyArg     = flag.String("proxy", "", "Ссылки MTProto-прокси (через запятую или перенос строки)")
 		proxiesFile  = flag.String("proxies-file", "", "Файл со списком ссылок MTProto-прокси")
 		checkProxies = flag.Bool("check-proxies", false, "Проверить список MTProto-прокси и выйти")
+		syncContacts = flag.Bool("sync-contacts", false, "Добавить все серверные и клиентские аккаунты друг другу в контакты через активный MTProxy")
 		modeFlag     = flag.String("mode", "", "Режим работы: socks | tunfd | both")
 		socksFlag    = flag.String("socks", "127.0.0.1:1080", "Адрес локального SOCKS5-сервера")
 		tunSockFlag  = flag.String("tun-fd-sock", "", "Имя abstract Unix-сокета (@...) для приёма TUN fd от Android")
@@ -216,6 +219,16 @@ func main() {
 	// Mode 4: Standalone MTProxy checker (invoked by Android "Проверить прокси" button or CLI)
 	if *checkProxies {
 		runProxyCheckMode(ctx, *proxyArg, *proxiesFile)
+		return
+	}
+
+	// Mode 4b: Mutual contacts sync for all client accounts -> server peers + other client accounts (over active MTProxy!)
+	if *syncContacts {
+		rtCfg, err := buildRuntimeConfig(ctx, *configPath, *bundlePath, *sessionsPath, *proxyArg, *proxiesFile, *modeFlag, *socksFlag, *tunSockFlag, *tunMTUFlag)
+		if err != nil {
+			log.Fatalf("[CONTACTS] Ошибка конфигурации: %v", err)
+		}
+		runSyncContactsMode(ctx, rtCfg, *authAPIID, *authAPIHash)
 		return
 	}
 
@@ -573,3 +586,147 @@ func buildRuntimeConfig(
 	rt.Bundle.Tuning.Normalize()
 	return &rt, nil
 }
+
+func runSyncContactsMode(ctx context.Context, rtCfg *RuntimeConfig, fallbackAPIID int, fallbackAPIHash string) {
+	allClients := append([]tgsession.AccountSession{}, rtCfg.Bundle.ClientSessions...)
+	allClients = append(allClients, rtCfg.ExtraSessions...)
+	if len(allClients) == 0 {
+		log.Fatal("[CONTACTS] Нет клиентских аккаунтов для синхронизации контактов")
+	}
+
+	var parsedProxies []mtproxy.ProxyConfig
+	if len(rtCfg.Bundle.Proxies) > 0 {
+		list, _ := mtproxy.ParseMany(strings.Join(rtCfg.Bundle.Proxies, "\n"))
+		parsedProxies = list
+	}
+	var resolver dcs.Resolver
+	if len(parsedProxies) > 0 {
+		mtproxy.WarmupDNSCache(ctx, parsedProxies)
+		mgr := mtproxy.NewManager(parsedProxies, nil)
+		resolver = mgr.DynamicResolver(nil)
+		log.Printf("[CONTACTS] Синхронизация контактов через MTProxy %s...", parsedProxies[0].Addr())
+	} else {
+		log.Println("[CONTACTS] Синхронизация контактов напрямую...")
+	}
+
+	// Build unified target peer list: all server peers + all client accounts
+	var allTargets []tgsession.ServerPeer
+	seen := make(map[string]bool)
+	addTarget := func(p tgsession.ServerPeer) {
+		if p.UserID == 0 && strings.TrimSpace(p.Username) == "" && strings.TrimSpace(p.Phone) == "" {
+			return
+		}
+		key := fmt.Sprintf("u:%s|p:%s", strings.ToLower(strings.TrimPrefix(p.Username, "@")), strings.TrimPrefix(p.Phone, "+"))
+		if p.UserID != 0 {
+			key = fmt.Sprintf("id:%d", p.UserID)
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		allTargets = append(allTargets, p)
+	}
+	for _, sp := range rtCfg.Bundle.ServerPeers {
+		addTarget(sp)
+	}
+	for _, cs := range allClients {
+		addTarget(tgsession.ServerPeer{
+			Name:     cs.Name,
+			UserID:   cs.UserID,
+			Username: cs.Username,
+			Phone:    cs.Phone,
+			DCID:     cs.DCID,
+		})
+	}
+
+	totalAdded := 0
+	totalAlready := 0
+	totalErrors := 0
+
+	for _, acc := range allClients {
+		if ctx.Err() != nil {
+			break
+		}
+		apiID := acc.APIID
+		if apiID == 0 {
+			apiID = rtCfg.Bundle.APIID
+		}
+		if apiID == 0 {
+			apiID = fallbackAPIID
+		}
+		apiHash := acc.APIHash
+		if apiHash == "" {
+			apiHash = rtCfg.Bundle.APIHash
+		}
+		if apiHash == "" {
+			apiHash = fallbackAPIHash
+		}
+		if apiID == 0 || apiHash == "" {
+			apiID = telegram.TestAppID
+			apiHash = telegram.TestAppHash
+		}
+
+		accCopy := acc
+		st := tgsession.NewStorage(&accCopy, false)
+		cl := telegram.NewClient(apiID, apiHash, telegram.Options{
+			SessionStorage:   st,
+			Resolver:         resolver,
+			NoUpdates:        true,
+			DialTimeout:      20 * time.Second,
+			MigrationTimeout: 25 * time.Second,
+			MaxRetries:       2,
+		})
+
+		runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		err := cl.Run(runCtx, func(rctx context.Context) error {
+			self, serr := cl.Self(rctx)
+			if serr != nil {
+				return serr
+			}
+			_ = tgtransport.ConfigureCallPrivacy(rctx, cl.API())
+			selfLabel := fmt.Sprintf("user_%d", self.ID)
+			if self.Username != "" {
+				selfLabel = "@" + self.Username
+			}
+
+			for i, target := range allTargets {
+				if target.UserID != 0 && target.UserID == self.ID {
+					continue
+				}
+				if i > 0 {
+					select {
+					case <-rctx.Done():
+						return rctx.Err()
+					case <-time.After(850 * time.Millisecond):
+					}
+				}
+				res := tgtransport.EnsurePeerContact(rctx, cl.API(), self.ID, target, false)
+				emitEvent("CONTACT_SYNC", res)
+				if res.Error != "" {
+					totalErrors++
+					log.Printf("[CONTACTS] ⚠️ %s -> %s: %s", selfLabel, res.TargetLabel, res.Error)
+				} else if res.Added {
+					totalAdded++
+					log.Printf("[CONTACTS] ✅ %s добавил в контакты %s (mutual=%v)", selfLabel, res.TargetLabel, res.Mutual)
+				} else if res.AlreadyContact {
+					totalAlready++
+					log.Printf("[CONTACTS] ✓ %s: %s уже в контактах (mutual=%v)", selfLabel, res.TargetLabel, res.Mutual)
+				}
+			}
+			return nil
+		})
+		cancel()
+		if err != nil {
+			totalErrors++
+			log.Printf("[CONTACTS] ❌ Аккаунт %s (user_id=%d): %v", acc.Name, acc.UserID, err)
+		}
+	}
+
+	emitEvent("CONTACT_SYNC_DONE", map[string]int{
+		"added":   totalAdded,
+		"already": totalAlready,
+		"errors":  totalErrors,
+	})
+	log.Printf("[CONTACTS] Завершено: добавлено=%d, уже в контактах=%d, ошибок=%d", totalAdded, totalAlready, totalErrors)
+}
+

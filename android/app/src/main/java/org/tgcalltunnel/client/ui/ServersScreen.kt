@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
@@ -85,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.tgcalltunnel.client.AppRepository
 import org.tgcalltunnel.client.AuthTarget
 import org.tgcalltunnel.client.DeployManager
 import org.tgcalltunnel.client.InteractiveTelegramLoginDialog
@@ -109,6 +111,7 @@ fun ServersScreen() {
     val stepText by DeployManager.stepText.collectAsState()
     val deployLogs by DeployManager.deployLogs.collectAsState()
     val busyAction by DeployManager.busyAction.collectAsState()
+    val syncingContacts by AppRepository.syncingContacts.collectAsState()
     val animatedProgress by animateFloatAsState(targetValue = progress, label = "deploy_prog")
 
     var editingServer by remember { mutableStateOf<ManagedVpsServer?>(null) }
@@ -502,6 +505,34 @@ fun ServersScreen() {
                             Icon(Icons.Default.CloudUpload, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text("Загрузить сессии на VPS (JSON / ZIP / Telethon)")
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    DeployManager.syncAllMutualContacts(context, selectedServer)
+                                        .onSuccess { msg ->
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                        .onFailure { e -> errorModalMessage = e.message }
+                                }
+                            },
+                            enabled = !isDeploying && !syncingContacts && busyAction == null && selectedServer.remoteAccounts.isNotEmpty(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (syncingContacts) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.GroupAdd, contentDescription = null)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (syncingContacts) "Добавление взаимных контактов..."
+                                else "Подружить все аккаунты (взаимные контакты)",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
 
                         if (selectedServer.remoteAccounts.isEmpty()) {

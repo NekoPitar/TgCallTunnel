@@ -74,6 +74,7 @@ const (
 	ErrAccountDead
 	ErrCallDropped
 	ErrPrivacyRestricted
+	ErrPeerFlood
 )
 
 // ClassifyError inspects a gotd/Telegram RPC error and returns its ErrorKind and FLOOD_WAIT duration (if any).
@@ -99,6 +100,9 @@ func ClassifyError(err error) (ErrorKind, time.Duration) {
 			}
 			return ErrFloodWait, wait
 
+		case t == "PEER_FLOOD":
+			return ErrPeerFlood, 2 * time.Minute
+
 		case t == "USER_DEACTIVATED",
 			t == "USER_DEACTIVATED_BAN",
 			t == "AUTH_KEY_UNREGISTERED",
@@ -123,6 +127,9 @@ func ClassifyError(err error) (ErrorKind, time.Duration) {
 	}
 
 	up := strings.ToUpper(err.Error())
+	if strings.Contains(up, "PEER_FLOOD") {
+		return ErrPeerFlood, 2 * time.Minute
+	}
 	for _, deadToken := range []string{
 		"USER_DEACTIVATED_BAN",
 		"USER_DEACTIVATED",
@@ -506,12 +513,13 @@ type AccountNode struct {
 
 	readyCh chan struct{}
 
-	mu         sync.Mutex
-	dhCache    *dhParams
-	peerHashes map[int64]int64 // userID -> accessHash
-	active     map[int64]*CallSession
-	incoming   map[int64]*pendingIncomingCall
-	outgoing   map[int64]*pendingOutgoingCall
+	mu             sync.Mutex
+	dhCache        *dhParams
+	peerHashes     map[int64]int64 // userID -> accessHash
+	contactsSynced map[int64]bool  // userID -> already ensured in contacts
+	active         map[int64]*CallSession
+	incoming       map[int64]*pendingIncomingCall
+	outgoing       map[int64]*pendingOutgoingCall
 }
 
 // NewAccountNode creates an AccountNode for a single Telegram session.
@@ -547,14 +555,15 @@ func NewAccountNode(opts NodeOptions) (*AccountNode, error) {
 	}
 
 	n := &AccountNode{
-		opts:       opts,
-		storage:    storage,
-		disp:       disp,
-		readyCh:    make(chan struct{}),
-		peerHashes: make(map[int64]int64),
-		active:     make(map[int64]*CallSession),
-		incoming:   make(map[int64]*pendingIncomingCall),
-		outgoing:   make(map[int64]*pendingOutgoingCall),
+		opts:           opts,
+		storage:        storage,
+		disp:           disp,
+		readyCh:        make(chan struct{}),
+		peerHashes:     make(map[int64]int64),
+		contactsSynced: make(map[int64]bool),
+		active:         make(map[int64]*CallSession),
+		incoming:       make(map[int64]*pendingIncomingCall),
+		outgoing:       make(map[int64]*pendingOutgoingCall),
 	}
 
 	disp.OnPhoneCall(n.handleUpdatePhoneCall)
@@ -760,12 +769,49 @@ func (n *AccountNode) ResolveServerUser(ctx context.Context, peer tgsession.Serv
 	return nil, fmt.Errorf("cannot resolve access_hash for server user_id=%d (configure @username on server account!)", peer.UserID)
 }
 
+func (n *AccountNode) ensureContactOnce(ctx context.Context, inputUser *tg.InputUser, firstName, lastName, phone string) {
+	if inputUser == nil || inputUser.UserID == 0 || inputUser.AccessHash == 0 {
+		return
+	}
+	n.mu.Lock()
+	if n.contactsSynced[inputUser.UserID] {
+		n.mu.Unlock()
+		return
+	}
+	n.contactsSynced[inputUser.UserID] = true
+	n.mu.Unlock()
+
+	if strings.TrimSpace(firstName) == "" {
+		firstName = fmt.Sprintf("Peer%d", inputUser.UserID%100000)
+	}
+	phoneNorm := ""
+	if p := strings.TrimSpace(phone); p != "" {
+		phoneNorm = "+" + strings.TrimPrefix(p, "+")
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	_, err := n.api.ContactsAddContact(cctx, &tg.ContactsAddContactRequest{
+		AddPhonePrivacyException: true,
+		ID:                       inputUser,
+		FirstName:                firstName,
+		LastName:                 lastName,
+		Phone:                    phoneNorm,
+	})
+	if err == nil {
+		n.logf("[CONTACTS] ✅ Добавлен в контакты user_id=%d (%s)", inputUser.UserID, firstName)
+	}
+}
+
 // DialCall executes the full honest caller DH VoIP handshake (getDhConfig -> requestCall -> wait accepted -> confirmCall).
 func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, onSignaling func([]byte)) (*CallSession, error) {
 	inputUser, err := n.ResolveServerUser(ctx, peer)
 	if err != nil {
 		return nil, err
 	}
+
+	// Proactively add server peer to client contacts once so mutual contacts prevent PEER_FLOOD / privacy blocks
+	n.ensureContactOnce(ctx, inputUser, peerFirstName(peer), "TG", peer.Phone)
 
 	n.mu.Lock()
 	cachedDH := n.dhCache
@@ -956,6 +1002,14 @@ func (n *AccountNode) handleUpdatePhoneCall(ctx context.Context, e tg.Entities, 
 				Reason: &tg.PhoneCallDiscardReasonBusy{},
 			})
 			return nil
+		}
+		// Proactively add authorized caller to server contacts in background for mutual-contact trust!
+		if callerUser, ok := e.Users[call.AdminID]; ok && callerUser != nil && callerUser.AccessHash != 0 && !callerUser.Contact {
+			inCaller := &tg.InputUser{UserID: callerUser.ID, AccessHash: callerUser.AccessHash}
+			fn := callerUser.FirstName
+			ln := callerUser.LastName
+			ph := callerUser.Phone
+			go n.ensureContactOnce(context.Background(), inCaller, fn, ln, ph)
 		}
 		go n.acceptIncomingCall(call)
 
