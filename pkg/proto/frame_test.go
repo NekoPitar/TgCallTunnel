@@ -58,3 +58,39 @@ func TestBatchAndAddressesRoundTrip(t *testing.T) {
 		t.Fatalf("DecodeFileRefPayload mismatch: %+v vs %+v (err=%v)", gotRef, ref, err)
 	}
 }
+
+func TestHelloPayloadV1AndV2RoundTrip(t *testing.T) {
+	v1Raw := EncodeHelloPayload(HelloPayload{ClusterID: 0x1122334455667788})
+	if len(v1Raw) != 8 {
+		t.Fatalf("expected 8-byte v1 hello, got %d", len(v1Raw))
+	}
+	v1Dec, err := DecodeHelloPayload(v1Raw)
+	if err != nil || v1Dec.ClusterID != 0x1122334455667788 || v1Dec.HasTuning {
+		t.Fatalf("v1 decode mismatch: %+v err=%v", v1Dec, err)
+	}
+
+	v2 := HelloPayload{
+		ClusterID:            0xAABBCCDDEEFF0011,
+		HasTuning:            true,
+		HybridFileDownlink:   true,
+		VideoCall:            true,
+		BatchIntervalMs:      6,
+		MaxChunkBytes:        24576,
+		MaxPPS:               30.5,
+		MaxInflight:          10,
+		StreamWindowBytes:    1024 * 1024,
+		HybridThresholdBytes: 98304,
+	}
+	v2Raw := EncodeHelloPayload(v2)
+	if len(v2Raw) != HelloV2PayloadLength {
+		t.Fatalf("expected %d-byte v2 hello, got %d", HelloV2PayloadLength, len(v2Raw))
+	}
+	v2Dec, err := DecodeHelloPayload(v2Raw)
+	if err != nil {
+		t.Fatalf("DecodeHelloPayload v2: %v", err)
+	}
+	if v2Dec != v2 {
+		t.Fatalf("v2 decode mismatch:\ngot:  %+v\nwant: %+v", v2Dec, v2)
+	}
+}
+

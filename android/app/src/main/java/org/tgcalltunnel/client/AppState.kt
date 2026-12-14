@@ -119,6 +119,7 @@ data class PairTelemetry(
 
 data class LiveTunnelStats(
     val status: String = "DISCONNECTED", // DISCONNECTED, CONNECTING, CONNECTED
+    val callMode: String = "audio",
     val rxBps: Long = 0L,
     val txBps: Long = 0L,
     val bytesRx: Long = 0L,
@@ -142,9 +143,11 @@ data class AppConfig(
     val serverPeers: List<ServerPeerItem> = emptyList(),
     val clientSessions: List<ClientSessionItem> = emptyList(),
     val activePairs: Int = 2,
-    val batchIntervalMs: Int = 25,
-    val maxChunkBytes: Int = 8192,
-    val maxPps: Double = 12.0,
+    val callMode: String = "audio", // "audio" or "video"
+    val batchIntervalMs: Int = 10,
+    val maxChunkBytes: Int = 16384,
+    val maxPps: Double = 20.0,
+    val maxInflight: Int = 6,
     val hybridFileDownlink: Boolean = false,
     val hybridThresholdKb: Int = 96,
     val connectionMode: String = "vpn", // "vpn" or "socks"
@@ -384,9 +387,11 @@ object AppRepository {
                 selectedProxy = cur.selectedProxy.takeIf { it in mergedProxies } ?: mergedProxies.firstOrNull().orEmpty(),
                 clientSessions = mergedSessions,
                 activePairs = tuning?.optInt("active_pairs", cur.activePairs)?.takeIf { it > 0 } ?: cur.activePairs,
-                batchIntervalMs = tuning?.optInt("batch_interval_ms", cur.batchIntervalMs)?.takeIf { it >= 5 } ?: cur.batchIntervalMs,
+                callMode = tuning?.optString("call_mode", cur.callMode)?.takeIf { it == "audio" || it == "video" } ?: cur.callMode,
+                batchIntervalMs = tuning?.optInt("batch_interval_ms", cur.batchIntervalMs)?.takeIf { it >= 2 } ?: cur.batchIntervalMs,
                 maxChunkBytes = tuning?.optInt("max_chunk_bytes", cur.maxChunkBytes)?.takeIf { it >= 512 } ?: cur.maxChunkBytes,
                 maxPps = tuning?.optDouble("max_pps", cur.maxPps)?.takeIf { !it.isNaN() && it > 0.0 } ?: cur.maxPps,
+                maxInflight = tuning?.optInt("max_inflight", cur.maxInflight)?.takeIf { it in 1..16 } ?: cur.maxInflight,
                 hybridFileDownlink = tuning?.optBoolean("hybrid_file_downlink", cur.hybridFileDownlink) ?: cur.hybridFileDownlink,
                 hybridThresholdKb = tuning?.optInt("hybrid_threshold_bytes", cur.hybridThresholdKb * 1024)?.let { (it / 1024).coerceAtLeast(16) } ?: cur.hybridThresholdKb
             )
@@ -460,10 +465,12 @@ object AppRepository {
 
         val tuningJson = JSONObject().apply {
             put("active_pairs", cfg.activePairs)
+            put("call_mode", cfg.callMode)
             put("batch_interval_ms", cfg.batchIntervalMs)
             put("max_chunk_bytes", cfg.maxChunkBytes)
             put("max_pps", cfg.maxPps)
-            put("stream_window_bytes", 256 * 1024)
+            put("max_inflight", cfg.maxInflight)
+            put("stream_window_bytes", 1024 * 1024)
             put("hybrid_file_downlink", cfg.hybridFileDownlink)
             put("hybrid_threshold_bytes", cfg.hybridThresholdKb * 1024)
             put("call_max_lifetime_sec", 1800)
@@ -490,7 +497,7 @@ object AppRepository {
             if (!tunFdSockPath.isNullOrBlank()) {
                 put("tun_fd_sock", tunFdSockPath)
             }
-            put("tun_mtu", 1380)
+            put("tun_mtu", 1500)
             put("local_socks", "127.0.0.1:${cfg.localSocksPort}")
             put("enable_socks_in_vpn", cfg.enableSocksInVpn)
             put("bundle", bundleJson)
@@ -505,6 +512,7 @@ object AppRepository {
         runCatching {
             val secure = SecureStringStore(appContext)
             val obj = JSONObject().apply {
+                put("config_schema", 2)
                 put("psk_enc", secure.encrypt(cfg.psk))
                 put("api_id", cfg.apiId)
                 put("api_hash_enc", secure.encrypt(cfg.apiHash))
@@ -513,9 +521,11 @@ object AppRepository {
                 put("server_peers", JSONArray().apply { cfg.serverPeers.forEach { put(it.toJson()) } })
                 put("client_sessions", JSONArray().apply { cfg.clientSessions.forEach { put(JSONObject(it.rawJson)) } })
                 put("active_pairs", cfg.activePairs)
+                put("call_mode", cfg.callMode)
                 put("batch_interval_ms", cfg.batchIntervalMs)
                 put("max_chunk_bytes", cfg.maxChunkBytes)
                 put("max_pps", cfg.maxPps)
+                put("max_inflight", cfg.maxInflight)
                 put("hybrid_file_downlink", cfg.hybridFileDownlink)
                 put("hybrid_threshold_kb", cfg.hybridThresholdKb)
                 put("connection_mode", cfg.connectionMode)
@@ -568,6 +578,21 @@ object AppRepository {
         val psk = secure.decrypt(obj.optString("psk_enc", "")).ifBlank { obj.optString("psk", "") }
         val apiHash = secure.decrypt(obj.optString("api_hash_enc", "")).ifBlank { obj.optString("api_hash", "") }
 
+        val schema = obj.optInt("config_schema", 1)
+        var batchMs = obj.optInt("batch_interval_ms", 10).coerceIn(2, 200)
+        var maxChunk = obj.optInt("max_chunk_bytes", 16384).coerceIn(512, 61440)
+        var maxPps = obj.optDouble("max_pps", 20.0).takeIf { !it.isNaN() && it > 0.0 } ?: 20.0
+        val callMode = obj.optString("call_mode", "audio").let { if (it == "video") "video" else "audio" }
+        val defaultInflight = if (callMode == "video") 8 else 6
+        val maxInflight = obj.optInt("max_inflight", defaultInflight).coerceIn(1, 16)
+
+        // Seamless one-time upgrade for configs migrating from v1.1.4 slow defaults (25ms / 8KB / 12pps)
+        if (schema < 2 && batchMs == 25 && maxChunk == 8192 && maxPps == 12.0) {
+            batchMs = 10
+            maxChunk = 16384
+            maxPps = 20.0
+        }
+
         return AppConfig(
             psk = psk,
             apiId = obj.optInt("api_id", 0),
@@ -577,9 +602,11 @@ object AppRepository {
             serverPeers = peers,
             clientSessions = sessions,
             activePairs = obj.optInt("active_pairs", 2).coerceAtLeast(1),
-            batchIntervalMs = obj.optInt("batch_interval_ms", 25).coerceIn(5, 200),
-            maxChunkBytes = obj.optInt("max_chunk_bytes", 8192).coerceIn(512, 61440),
-            maxPps = obj.optDouble("max_pps", 12.0).takeIf { !it.isNaN() && it > 0.0 } ?: 12.0,
+            callMode = callMode,
+            batchIntervalMs = batchMs,
+            maxChunkBytes = maxChunk,
+            maxPps = maxPps,
+            maxInflight = maxInflight,
             hybridFileDownlink = obj.optBoolean("hybrid_file_downlink", false),
             hybridThresholdKb = obj.optInt("hybrid_threshold_kb", 96).coerceAtLeast(16),
             connectionMode = obj.optString("connection_mode", "vpn"),

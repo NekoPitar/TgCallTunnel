@@ -37,7 +37,7 @@ const (
 	maxPendingSignalingPackets = 256
 )
 
-// DefaultLibraryVersions matches Telegram Android tgcalls registered versions so the server activates WebRTC signaling routing.
+// DefaultLibraryVersions matches Telegram Android tgcalls registered versions so the server activates WebRTC audio & video signaling routing.
 var DefaultLibraryVersions = []string{
 	"2.4.4",
 	"2.7.7",
@@ -50,6 +50,8 @@ var DefaultLibraryVersions = []string{
 	"9.0.0",
 	"10.0.0",
 	"11.0.0",
+	"12.0.0",
+	"13.0.0",
 }
 
 // DefaultCallProtocol returns the exact TL_phoneCallProtocol used in VoIPService.java.
@@ -75,6 +77,7 @@ const (
 	ErrCallDropped
 	ErrPrivacyRestricted
 	ErrPeerFlood
+	ErrChunkTooLarge
 )
 
 // ClassifyError inspects a gotd/Telegram RPC error and returns its ErrorKind and FLOOD_WAIT duration (if any).
@@ -120,6 +123,12 @@ func ClassifyError(err error) (ErrorKind, time.Duration) {
 			t == "CALL_PROTOCOL_FLAGS_INVALID":
 			return ErrCallDropped, 0
 
+		case t == "DATA_INVALID",
+			t == "DATA_TOO_LONG",
+			t == "INPUT_REQUEST_TOO_LONG",
+			t == "SIGNALING_DATA_INVALID":
+			return ErrChunkTooLarge, 0
+
 		case t == "USER_PRIVACY_RESTRICTED",
 			t == "USER_IS_BLOCKED":
 			return ErrPrivacyRestricted, 0
@@ -129,6 +138,9 @@ func ClassifyError(err error) (ErrorKind, time.Duration) {
 	up := strings.ToUpper(err.Error())
 	if strings.Contains(up, "PEER_FLOOD") {
 		return ErrPeerFlood, 2 * time.Minute
+	}
+	if strings.Contains(up, "INPUT_REQUEST_TOO_LONG") || strings.Contains(up, "DATA_TOO_LONG") {
+		return ErrChunkTooLarge, 0
 	}
 	for _, deadToken := range []string{
 		"USER_DEACTIVATED_BAN",
@@ -264,21 +276,28 @@ func deriveAuthKeyAndFingerprint(params *dhParams, expBytes []byte, peerPubBytes
 
 // ─── Active Call Session ───
 
-// CallSession represents one established 1-on-1 MTProto call transporting signaling packets.
+// CallSession represents one established 1-on-1 MTProto audio or video call transporting signaling packets.
 type CallSession struct {
 	CallID         int64
 	AccessHash     int64
 	PeerUserID     int64
 	PeerAccessHash int64
 	KeyFingerprint int64
+	Video          bool
 	StartedAt      time.Time
 
+	client      *telegram.Client
 	api         *tg.Client
 	onSignaling func(data []byte)
 	doneCh      chan struct{}
 	closeOnce   sync.Once
 	discardOnce sync.Once
 	discarded   atomic.Bool
+}
+
+// Client returns the underlying *telegram.Client (used for multi-connection / cross-DC file transfers).
+func (c *CallSession) Client() *telegram.Client {
+	return c.client
 }
 
 // Peer returns the TL_inputPhoneCall for RPC requests.
@@ -294,12 +313,15 @@ func (c *CallSession) Done() <-chan struct{} {
 	return c.doneCh
 }
 
-// SendSignaling sends a binary payload via phone.sendSignalingData.
+// SendSignaling sends a binary payload via phone.sendSignalingData with a bounded per-RPC timeout.
 func (c *CallSession) SendSignaling(ctx context.Context, data []byte) error {
 	if c.discarded.Load() {
 		return errors.New("tgtransport: call already discarded")
 	}
-	ok, err := c.api.PhoneSendSignalingData(ctx, &tg.PhoneSendSignalingDataRequest{
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	ok, err := c.api.PhoneSendSignalingData(sctx, &tg.PhoneSendSignalingDataRequest{
 		Peer: c.Peer(),
 		Data: data,
 	})
@@ -325,6 +347,7 @@ func (c *CallSession) Discard(ctx context.Context) error {
 		dctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
 		_, discardErr = c.api.PhoneDiscardCall(dctx, &tg.PhoneDiscardCallRequest{
+			Video:        c.Video,
 			Peer:         c.Peer(),
 			Duration:     dur,
 			Reason:       &tg.PhoneCallDiscardReasonHangup{},
@@ -340,13 +363,19 @@ func (c *CallSession) markClosed() {
 	})
 }
 
-// UploadHybridBlock uploads an encrypted downlink chunk via upload.saveFilePart + messages.sendMedia to the call peer.
+// UploadHybridBlock uploads an encrypted downlink chunk via dedicated Uploader pool + messages.sendMedia.
 func (c *CallSession) UploadHybridBlock(ctx context.Context, cipherBlob []byte, nonce [12]byte) (proto.FileRefPayload, error) {
 	var zero proto.FileRefPayload
 	if c.PeerUserID == 0 {
 		return zero, errors.New("hybrid upload: missing peer user_id")
 	}
-	up := uploader.NewUploader(c.api)
+	var up *uploader.Uploader
+	if c.client != nil {
+		// Uses dedicated multi-connection upload pool so large chunks NEVER choke primary signaling RPCs!
+		up = c.client.Uploader().WithPartSize(512 * 1024).WithThreads(4)
+	} else {
+		up = uploader.NewUploader(c.api).WithPartSize(512 * 1024).WithThreads(4)
+	}
 	inFile, err := up.FromBytes(ctx, "blk.dat", cipherBlob)
 	if err != nil {
 		return zero, fmt.Errorf("hybrid upload saveFilePart: %w", err)
@@ -361,10 +390,10 @@ func (c *CallSession) UploadHybridBlock(ctx context.Context, cipherBlob []byte, 
 		AccessHash: c.PeerAccessHash,
 	}
 	mediaReq := &tg.MessagesSendMediaRequest{
-		Silent:   true,
+		Silent:     true,
 		Noforwards: true,
-		Peer:     peer,
-		RandomID: rndID,
+		Peer:       peer,
+		RandomID:   rndID,
 		Media: &tg.InputMediaUploadedDocument{
 			File:     inFile,
 			MimeType: "application/octet-stream",
@@ -409,19 +438,77 @@ func (c *CallSession) UploadHybridBlock(ctx context.Context, cipherBlob []byte, 
 	}, nil
 }
 
-// DownloadHybridBlock downloads an encrypted downlink chunk via upload.getFile through the client's MTProxy and deletes the message.
-func DownloadHybridBlock(ctx context.Context, api *tg.Client, ref proto.FileRefPayload) ([]byte, error) {
+type memWriterAt struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (m *memWriterAt) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative offset")
+	}
+	end := int(off) + len(p)
+	m.mu.Lock()
+	if end > len(m.buf) {
+		grown := make([]byte, end)
+		copy(grown, m.buf)
+		m.buf = grown
+	}
+	copy(m.buf[off:], p)
+	m.mu.Unlock()
+	return len(p), nil
+}
+
+// DownloadHybridBlock downloads an encrypted downlink chunk via multi-threaded cross-DC upload.getFile and deletes the message.
+func DownloadHybridBlock(ctx context.Context, client *telegram.Client, api *tg.Client, ref proto.FileRefPayload) ([]byte, error) {
 	loc := &tg.InputDocumentFileLocation{
 		ID:            ref.DocID,
 		AccessHash:    ref.AccessHash,
 		FileReference: ref.FileReference,
 	}
-	var buf bytes.Buffer
-	dl := downloader.NewDownloader()
-	if _, err := dl.Download(api, loc).Stream(ctx, &buf); err != nil {
-		return nil, fmt.Errorf("hybrid upload.getFile: %w", err)
+
+	var data []byte
+	var dlErr error
+	if client != nil {
+		// Uses Client.FileDC pool: automatically follows FILE_MIGRATE_X (e.g. DC1 <-> DC2) and avoids primary signaling contention!
+		if ref.Size > 0 {
+			w := &memWriterAt{buf: make([]byte, ref.Size)}
+			_, dlErr = client.Download(loc).WithThreads(4).Parallel(ctx, w)
+			data = w.buf
+		} else {
+			var buf bytes.Buffer
+			_, dlErr = client.Download(loc).Stream(ctx, &buf)
+			data = buf.Bytes()
+		}
 	}
-	if ref.MsgID > 0 {
+	if (client == nil || dlErr != nil) && api != nil && ctx.Err() == nil {
+		dl := downloader.NewDownloader().WithPartSize(512 * 1024)
+		if ref.Size > 0 {
+			w := &memWriterAt{buf: make([]byte, ref.Size)}
+			if _, err := dl.Download(api, loc).WithThreads(4).Parallel(ctx, w); err != nil {
+				if dlErr != nil {
+					return nil, fmt.Errorf("hybrid upload.getFile: %w (fallback: %v)", dlErr, err)
+				}
+				return nil, fmt.Errorf("hybrid upload.getFile parallel: %w", err)
+			}
+			data = w.buf
+			dlErr = nil
+		} else {
+			var buf bytes.Buffer
+			if _, err := dl.Download(api, loc).Stream(ctx, &buf); err != nil {
+				if dlErr != nil {
+					return nil, fmt.Errorf("hybrid upload.getFile: %w (fallback: %v)", dlErr, err)
+				}
+				return nil, fmt.Errorf("hybrid upload.getFile: %w", err)
+			}
+			data = buf.Bytes()
+			dlErr = nil
+		}
+	}
+	if dlErr != nil {
+		return nil, fmt.Errorf("hybrid upload.getFile: %w", dlErr)
+	}
+	if ref.MsgID > 0 && api != nil {
 		go func(id int) {
 			dctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
@@ -431,7 +518,7 @@ func DownloadHybridBlock(ctx context.Context, api *tg.Client, ref proto.FileRefP
 			})
 		}(int(ref.MsgID))
 	}
-	return buf.Bytes(), nil
+	return data, nil
 }
 
 func extractDocumentFromUpdates(u tg.UpdatesClass) (int32, *tg.Document) {
@@ -490,6 +577,7 @@ type pendingIncomingCall struct {
 	callID     int64
 	accessHash int64
 	adminID    int64
+	video      bool
 	gaHash     []byte
 	expB       []byte
 	dh         *dhParams
@@ -511,12 +599,15 @@ type AccountNode struct {
 	client  *telegram.Client
 	api     *tg.Client
 
-	readyCh chan struct{}
+	readyCh         chan struct{}
+	isReady         atomic.Bool
+	reconnectWakeCh chan struct{}
 
 	mu             sync.Mutex
 	dhCache        *dhParams
-	peerHashes     map[int64]int64 // userID -> accessHash
-	contactsSynced map[int64]bool  // userID -> already ensured in contacts
+	peerHashes     map[int64]int64  // userID -> accessHash
+	fileRefs       map[int64][]byte // docID -> client-owned FileReference (for HybridFileDownlink)
+	contactsSynced map[int64]bool   // userID -> already ensured in contacts
 	active         map[int64]*CallSession
 	incoming       map[int64]*pendingIncomingCall
 	outgoing       map[int64]*pendingOutgoingCall
@@ -555,28 +646,49 @@ func NewAccountNode(opts NodeOptions) (*AccountNode, error) {
 	}
 
 	n := &AccountNode{
-		opts:           opts,
-		storage:        storage,
-		disp:           disp,
-		readyCh:        make(chan struct{}),
-		peerHashes:     make(map[int64]int64),
-		contactsSynced: make(map[int64]bool),
-		active:         make(map[int64]*CallSession),
-		incoming:       make(map[int64]*pendingIncomingCall),
-		outgoing:       make(map[int64]*pendingOutgoingCall),
+		opts:            opts,
+		storage:         storage,
+		disp:            disp,
+		readyCh:         make(chan struct{}),
+		reconnectWakeCh: make(chan struct{}, 1),
+		peerHashes:      make(map[int64]int64),
+		fileRefs:        make(map[int64][]byte),
+		contactsSynced:  make(map[int64]bool),
+		active:          make(map[int64]*CallSession),
+		incoming:        make(map[int64]*pendingIncomingCall),
+		outgoing:        make(map[int64]*pendingOutgoingCall),
 	}
 
 	disp.OnPhoneCall(n.handleUpdatePhoneCall)
 	disp.OnPhoneCallSignalingData(n.handleUpdateSignalingData)
+	disp.OnNewMessage(n.handleUpdateNewMessage)
 
 	n.client = telegram.NewClient(apiID, apiHash, telegram.Options{
-		SessionStorage:   storage,
-		Resolver:         opts.Resolver,
-		UpdateHandler:    disp,
-		DialTimeout:      20 * time.Second,
-		MigrationTimeout: 25 * time.Second,
-		RetryInterval:    2 * time.Second,
-		MaxRetries:       3,
+		SessionStorage:    storage,
+		Resolver:          opts.Resolver,
+		UpdateHandler:     disp,
+		DialTimeout:       20 * time.Second,
+		MigrationTimeout:  25 * time.Second,
+		RetryInterval:     2 * time.Second,
+		MaxRetries:        3,
+		CompressThreshold: -1, // Payloads are already ChaCha20-Poly1305 encrypted; skip wasteful GZIP!
+		AckInterval:       100 * time.Millisecond,
+		AckBatchSize:      32,
+		PingInterval:      20 * time.Second,
+		PingTimeout:       20 * time.Second,
+		FilePoolSize:      4,
+		FileConnRequests:  6,
+		UploadPoolSize:    4,
+		OnConnectionState: func(state telegram.ConnectionState) {
+			if state == telegram.ConnectionStateReady && n.isReady.Load() {
+				// Immediately re-prime UpdatesGetState after any underlying MTProxy/TCP reconnect
+				// so Telegram DC resumes pushing updatePhoneCallSignalingData with zero stall!
+				select {
+				case n.reconnectWakeCh <- struct{}{}:
+				default:
+				}
+			}
+		},
 		Device: telegram.DeviceConfig{
 			DeviceModel:    devModel,
 			SystemVersion:  sysVer,
@@ -592,6 +704,54 @@ func NewAccountNode(opts NodeOptions) (*AccountNode, error) {
 // API returns the underlying *tg.Client once Ready() is closed.
 func (n *AccountNode) API() *tg.Client {
 	return n.api
+}
+
+// Client returns the underlying *telegram.Client (for multi-connection cross-DC downloads).
+func (n *AccountNode) Client() *telegram.Client {
+	return n.client
+}
+
+// LookupFileReference returns a client-received FileReference cached from UpdateNewMessage for docID, if seen.
+func (n *AccountNode) LookupFileReference(docID int64) []byte {
+	n.mu.Lock()
+	ref := n.fileRefs[docID]
+	n.mu.Unlock()
+	if len(ref) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(ref))
+	copy(cp, ref)
+	return cp
+}
+
+func (n *AccountNode) handleUpdateNewMessage(_ context.Context, _ tg.Entities, u *tg.UpdateNewMessage) error {
+	msg, ok := u.Message.(*tg.Message)
+	if !ok || msg.Media == nil {
+		return nil
+	}
+	docMedia, ok := msg.Media.(*tg.MessageMediaDocument)
+	if !ok || docMedia.Document == nil {
+		return nil
+	}
+	doc, ok := docMedia.Document.(*tg.Document)
+	if !ok || doc.ID == 0 || len(doc.FileReference) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(doc.FileReference))
+	copy(cp, doc.FileReference)
+	n.mu.Lock()
+	if len(n.fileRefs) >= 64 {
+		// Evict arbitrary old entries to bound memory
+		for k := range n.fileRefs {
+			delete(n.fileRefs, k)
+			if len(n.fileRefs) < 48 {
+				break
+			}
+		}
+	}
+	n.fileRefs[doc.ID] = cp
+	n.mu.Unlock()
+	return nil
 }
 
 // Account returns the latest account metadata (including self UserID and DCID).
@@ -630,16 +790,21 @@ func (n *AccountNode) Run(ctx context.Context) error {
 		// Prime state via UpdatesGetState so Telegram pushes realtime updatePhoneCall & updatePhoneCallSignalingData!
 		_, _ = n.api.UpdatesGetState(ctx)
 
+		n.isReady.Store(true)
 		close(n.readyCh)
 
-		// Periodic UpdatesGetState keepalive every 45s so MTProto session stays subscribed to realtime updates.
-		ticker := time.NewTicker(45 * time.Second)
+		// Periodic UpdatesGetState keepalive every 40s + immediate re-prime on any MTProto reconnect.
+		ticker := time.NewTicker(40 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				n.discardAllActive()
 				return ctx.Err()
+			case <-n.reconnectWakeCh:
+				pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_, _ = n.api.UpdatesGetState(pctx)
+				cancel()
 			case <-ticker.C:
 				pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				_, _ = n.api.UpdatesGetState(pctx)
@@ -804,7 +969,8 @@ func (n *AccountNode) ensureContactOnce(ctx context.Context, inputUser *tg.Input
 }
 
 // DialCall executes the full honest caller DH VoIP handshake (getDhConfig -> requestCall -> wait accepted -> confirmCall).
-func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, onSignaling func([]byte)) (*CallSession, error) {
+// When video is true, initiates a Telegram Video Call (TL_phone.requestCall video=true).
+func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, video bool, onSignaling func([]byte)) (*CallSession, error) {
 	inputUser, err := n.ResolveServerUser(ctx, peer)
 	if err != nil {
 		return nil, err
@@ -841,6 +1007,7 @@ func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, o
 	}
 
 	reqRes, err := n.api.PhoneRequestCall(ctx, &tg.PhoneRequestCallRequest{
+		Video:    video,
 		UserID:   inputUser,
 		RandomID: randomID,
 		GAHash:   gaHash[:],
@@ -856,6 +1023,7 @@ func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, o
 				Phone:     peer.Phone,
 			})
 			reqRes, err = n.api.PhoneRequestCall(ctx, &tg.PhoneRequestCallRequest{
+				Video:    video,
 				UserID:   inputUser,
 				RandomID: randomID + 1,
 				GAHash:   gaHash[:],
@@ -900,6 +1068,7 @@ func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, o
 	select {
 	case <-ctx.Done():
 		_, _ = n.api.PhoneDiscardCall(context.Background(), &tg.PhoneDiscardCallRequest{
+			Video:  video,
 			Peer:   tg.InputPhoneCall{ID: callID, AccessHash: accessHash},
 			Reason: &tg.PhoneCallDiscardReasonMissed{},
 		})
@@ -916,6 +1085,7 @@ func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, o
 	_, fingerprint, err := deriveAuthKeyAndFingerprint(dh, expA, accepted.GB)
 	if err != nil {
 		_, _ = n.api.PhoneDiscardCall(context.Background(), &tg.PhoneDiscardCallRequest{
+			Video:  video,
 			Peer:   tg.InputPhoneCall{ID: callID, AccessHash: accessHash},
 			Reason: &tg.PhoneCallDiscardReasonDisconnect{},
 		})
@@ -928,7 +1098,9 @@ func (n *AccountNode) DialCall(ctx context.Context, peer tgsession.ServerPeer, o
 		PeerUserID:     inputUser.UserID,
 		PeerAccessHash: inputUser.AccessHash,
 		KeyFingerprint: fingerprint,
+		Video:          video,
 		StartedAt:      time.Now(),
+		client:         n.client,
 		api:            n.api,
 		onSignaling:    onSignaling,
 		doneCh:         make(chan struct{}),
@@ -998,6 +1170,7 @@ func (n *AccountNode) handleUpdatePhoneCall(ctx context.Context, e tg.Entities, 
 		if len(n.opts.AllowedClientIDs) > 0 && !n.opts.AllowedClientIDs[call.AdminID] {
 			n.logf("[CALL] Ignoring incoming call %d from unauthorized user_id=%d", call.ID, call.AdminID)
 			_, _ = n.api.PhoneDiscardCall(ctx, &tg.PhoneDiscardCallRequest{
+				Video:  call.Video,
 				Peer:   tg.InputPhoneCall{ID: call.ID, AccessHash: call.AccessHash},
 				Reason: &tg.PhoneCallDiscardReasonBusy{},
 			})
@@ -1043,11 +1216,14 @@ func (n *AccountNode) handleUpdatePhoneCall(ctx context.Context, e tg.Entities, 
 			return nil
 		}
 
+		isVideo := call.Video || inc.video
+
 		// Verify SHA256(g_a) == g_a_hash (VoIPService.java line 2085)
 		gotHash := sha256.Sum256(call.GAOrB)
 		if len(inc.gaHash) != 32 || subtle.ConstantTimeCompare(gotHash[:], inc.gaHash) != 1 {
 			n.logf("[CALL] Rejecting call %d: g_a_hash mismatch!", call.ID)
 			_, _ = n.api.PhoneDiscardCall(ctx, &tg.PhoneDiscardCallRequest{
+				Video:  isVideo,
 				Peer:   tg.InputPhoneCall{ID: call.ID, AccessHash: call.AccessHash},
 				Reason: &tg.PhoneCallDiscardReasonDisconnect{},
 			})
@@ -1059,6 +1235,7 @@ func (n *AccountNode) handleUpdatePhoneCall(ctx context.Context, e tg.Entities, 
 		if err != nil || fp != call.KeyFingerprint {
 			n.logf("[CALL] Rejecting call %d: key_fingerprint mismatch (got=%d want=%d err=%v)", call.ID, call.KeyFingerprint, fp, err)
 			_, _ = n.api.PhoneDiscardCall(ctx, &tg.PhoneDiscardCallRequest{
+				Video:  isVideo,
 				Peer:   tg.InputPhoneCall{ID: call.ID, AccessHash: call.AccessHash},
 				Reason: &tg.PhoneCallDiscardReasonDisconnect{},
 			})
@@ -1071,7 +1248,9 @@ func (n *AccountNode) handleUpdatePhoneCall(ctx context.Context, e tg.Entities, 
 			PeerUserID:     call.AdminID,
 			PeerAccessHash: peerAH,
 			KeyFingerprint: fp,
+			Video:          isVideo,
 			StartedAt:      time.Now(),
+			client:         n.client,
 			api:            n.api,
 			doneCh:         make(chan struct{}),
 		}
@@ -1082,11 +1261,24 @@ func (n *AccountNode) handleUpdatePhoneCall(ctx context.Context, e tg.Entities, 
 			})
 		}
 
+		// Evict any superseded zombie call from the exact same client user_id on this server account
+		var staleCalls []*CallSession
 		n.mu.Lock()
+		for oldID, oldSess := range n.active {
+			if oldID != call.ID && oldSess.PeerUserID == call.AdminID {
+				staleCalls = append(staleCalls, oldSess)
+				delete(n.active, oldID)
+			}
+		}
 		n.active[call.ID] = sess
 		early := inc.earlyData
 		inc.earlyData = nil
 		n.mu.Unlock()
+
+		for _, old := range staleCalls {
+			old.discarded.Store(true)
+			old.markClosed()
+		}
 
 		if sess.onSignaling != nil {
 			for _, pkt := range early {
@@ -1156,6 +1348,7 @@ func (n *AccountNode) acceptIncomingCall(req *tg.PhoneCallRequested) {
 		callID:     req.ID,
 		accessHash: req.AccessHash,
 		adminID:    req.AdminID,
+		video:      req.Video,
 		gaHash:     gaHashCopy,
 		expB:       expB,
 		dh:         dh,
@@ -1178,7 +1371,11 @@ func (n *AccountNode) acceptIncomingCall(req *tg.PhoneCallRequested) {
 		n.logf("[CALL] phone.acceptCall(%d) failed: %v", req.ID, err)
 		return
 	}
-	n.logf("[CALL] Accepted incoming call id=%d from user_id=%d, awaiting confirmCall", req.ID, req.AdminID)
+	callKind := "аудиозвонок"
+	if req.Video {
+		callKind = "видеозвонок"
+	}
+	n.logf("[CALL] Принят входящий %s id=%d от user_id=%d, ожидание confirmCall", callKind, req.ID, req.AdminID)
 }
 
 func (n *AccountNode) handleUpdateSignalingData(_ context.Context, _ tg.Entities, u *tg.UpdatePhoneCallSignalingData) error {

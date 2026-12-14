@@ -45,7 +45,8 @@ type Engine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	nextID atomic.Uint32
+	nextID    atomic.Uint32
+	streamWin atomic.Int32
 
 	streamsMu sync.RWMutex
 	streams   map[uint32]*Stream
@@ -78,16 +79,25 @@ type udpNatEntry struct {
 
 // NewEngine creates and starts a Multiplexer Engine.
 func NewEngine(parentCtx context.Context, cfg Config) *Engine {
-	if cfg.StreamWindowBytes < 32*1024 {
-		cfg.StreamWindowBytes = 256 * 1024
+	if cfg.StreamWindowBytes < 64*1024 {
+		cfg.StreamWindowBytes = 1024 * 1024
 	}
 	if cfg.MaxDataPayload < 256 {
 		cfg.MaxDataPayload = 4096
 	}
+	if cfg.MaxDataPayload > 4096 {
+		cfg.MaxDataPayload = 4096
+	}
 	if cfg.DialTCP == nil {
-		d := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
+		d := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 20 * time.Second}
 		cfg.DialTCP = func(ctx context.Context, addr string) (net.Conn, error) {
-			return d.DialContext(ctx, "tcp", addr)
+			c, err := d.DialContext(ctx, "tcp", addr)
+			if err == nil {
+				if tc, ok := c.(*net.TCPConn); ok {
+					_ = tc.SetNoDelay(true)
+				}
+			}
+			return c, err
 		}
 	}
 	if cfg.DialUDP == nil {
@@ -106,6 +116,7 @@ func NewEngine(parentCtx context.Context, cfg Config) *Engine {
 		udpWaiters: make(map[uint32]chan []byte),
 		udpNat:     make(map[string]*udpNatEntry),
 	}
+	e.streamWin.Store(int32(cfg.StreamWindowBytes))
 	if cfg.IsServer {
 		e.nextID.Store(2) // even stream IDs if server ever initiates
 		go e.gcUDPNatLoop()
@@ -113,6 +124,25 @@ func NewEngine(parentCtx context.Context, cfg Config) *Engine {
 		e.nextID.Store(1) // odd stream IDs for client
 	}
 	return e
+}
+
+// SetStreamWindow dynamically updates the per-stream flow-control window (e.g. from v2 FrameHello).
+func (e *Engine) SetStreamWindow(winBytes int) {
+	if winBytes < 64*1024 {
+		return
+	}
+	if winBytes > 4*1024*1024 {
+		winBytes = 4 * 1024 * 1024
+	}
+	e.streamWin.Store(int32(winBytes))
+}
+
+func (e *Engine) currentStreamWindow() int {
+	w := int(e.streamWin.Load())
+	if w < 64*1024 {
+		return 1024 * 1024
+	}
+	return w
 }
 
 // Close shuts down the multiplexer and resets all open streams.
@@ -285,6 +315,28 @@ func (e *Engine) HandleBatch(pairID string, plainBatch []byte) error {
 	return nil
 }
 
+// HandlePacket decodes either an ARQ v2 ReliablePacket (handling SACK/dedup via rel) or a legacy v1 batch.
+func (e *Engine) HandlePacket(pairID string, plain []byte, rel *ReliableLink) error {
+	pkt, isV2, err := proto.DecodeReliablePacket(plain)
+	if err != nil {
+		return err
+	}
+	if !isV2 {
+		return e.HandleBatch(pairID, plain)
+	}
+	if rel != nil {
+		if !rel.AcceptIncoming(pkt) {
+			return nil // pure ACK or already-processed duplicate packet
+		}
+	} else if (pkt.Flags & proto.ReliableFlagAckOnly) != 0 {
+		return nil
+	}
+	if len(pkt.Body) == 0 {
+		return nil
+	}
+	return e.HandleBatch(pairID, pkt.Body)
+}
+
 // HandleFrames dispatches decoded mux frames arriving from pairID.
 func (e *Engine) HandleFrames(pairID string, frames []proto.Frame) {
 	for _, f := range frames {
@@ -448,7 +500,7 @@ func bridgeConnAndStream(conn net.Conn, st *Stream) {
 	// Remote TCP -> Mux Stream
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, 64*1024)
 		_, _ = io.CopyBuffer(st, conn, buf)
 		_ = st.CloseWrite()
 	}()
@@ -456,7 +508,7 @@ func bridgeConnAndStream(conn net.Conn, st *Stream) {
 	// Mux Stream -> Remote TCP
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, 64*1024)
 		_, _ = io.CopyBuffer(conn, st, buf)
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -655,6 +707,9 @@ type Stream struct {
 }
 
 func newStream(e *Engine, id uint32, pairID string, target string, maxPayload int, alreadyOpen bool) *Stream {
+	if maxPayload <= 0 || maxPayload > 4096 {
+		maxPayload = 4096
+	}
 	s := &Stream{
 		engine:     e,
 		id:         id,
@@ -663,7 +718,7 @@ func newStream(e *Engine, id uint32, pairID string, target string, maxPayload in
 		pairID:     pairID,
 		openAckCh:  make(chan error, 1),
 		outOfOrder: make(map[uint32][]byte),
-		sendWin:    e.cfg.StreamWindowBytes,
+		sendWin:    e.currentStreamWindow(),
 	}
 	s.rxCond = sync.NewCond(&s.rxMu)
 	s.txCond = sync.NewCond(&s.txMu)
@@ -738,8 +793,8 @@ func (s *Stream) handleIncomingData(seq uint32, data []byte) {
 		}
 		s.rxCond.Broadcast()
 	} else if seq > s.nextRxSeq {
-		// Cap out-of-order queue to prevent unbounded memory
-		if len(s.outOfOrder) < 512 {
+		// Cap out-of-order queue to prevent unbounded memory while supporting fast pipelined bursts
+		if len(s.outOfOrder) < 2048 {
 			if _, dup := s.outOfOrder[seq]; !dup {
 				cp := make([]byte, len(data))
 				copy(cp, data)
@@ -795,9 +850,12 @@ func (s *Stream) Read(p []byte) (int, error) {
 	if s.rxBuf.Len() > 0 {
 		n, _ := s.rxBuf.Read(p)
 		s.unackedRead += n
-		threshold := s.engine.cfg.StreamWindowBytes / 4
-		if threshold < 8192 {
-			threshold = 8192
+		threshold := s.engine.currentStreamWindow() / 6
+		if threshold < 16384 {
+			threshold = 16384
+		}
+		if threshold > 65536 {
+			threshold = 65536
 		}
 		if s.unackedRead >= threshold && !s.rxEOF && !s.closed.Load() {
 			ackToSend = uint32(s.unackedRead)

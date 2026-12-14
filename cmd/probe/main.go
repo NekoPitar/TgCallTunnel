@@ -40,6 +40,7 @@ func main() {
 		maxTestPPS  = flag.Int("max-test-pps", 25, "Максимальный тестируемый PPS до остановки (защита от длинного FLOOD_WAIT)")
 		fileKB      = flag.Int("file-kb", 256, "Размер тестового блока для замера upload.saveFilePart / upload.getFile (КБ)")
 		holdSec     = flag.Int("hold-sec", 15, "Время удержания звонка без медиапотока для проверки стабильности (сек)")
+		videoCall   = flag.Bool("video", false, "Использовать режим видеозвонка (phone.requestCall video=true)")
 	)
 	flag.Parse()
 
@@ -198,7 +199,7 @@ func main() {
 		Username: sSelf.Username,
 		Phone:    sSelf.Phone,
 		DCID:     sSelf.DCID,
-	}, func(data []byte) {
+	}, *videoCall, func(data []byte) {
 		select {
 		case callerRxCh <- data:
 		default:
@@ -377,7 +378,7 @@ func main() {
 	} else {
 		upKBps := (float64(len(cipherBlob)) / 1024.0) / upDur.Seconds()
 		dlStart := time.Now()
-		dlBlob, dlErr := tgtransport.DownloadHybridBlock(ctx, callerNode.API(), ref)
+		dlBlob, dlErr := tgtransport.DownloadHybridBlock(ctx, callerNode.Client(), callerNode.API(), ref)
 		dlDur := time.Since(dlStart)
 		if dlErr != nil {
 			fmt.Printf("      ⚠️ Hybrid upload OK (%.1f КБ/с), но upload.getFile ошибка: %v\n", upKBps, dlErr)

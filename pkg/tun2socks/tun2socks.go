@@ -29,7 +29,7 @@ import (
 
 const (
 	defaultNICID = tcpip.NICID(1)
-	defaultMTU   = 1380
+	defaultMTU   = 1500
 )
 
 // TunConfig configures the userspace gVisor L4 tun2socks bridge.
@@ -76,11 +76,31 @@ func StartTUN(parentCtx context.Context, cfg TunConfig) (*Bridge, error) {
 		},
 	})
 
-	// Enable TCP SACK for resilient recovery
+	// Enable TCP SACK, CUBIC congestion control, and receive buffer auto-tuning for fast local TUN delivery
 	sackOpt := tcpip.TCPSACKEnabled(true)
 	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sackOpt)
 
-	ep := channel.New(512, uint32(cfg.MTU), "")
+	ccOpt := tcpip.CongestionControlOption("cubic")
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &ccOpt)
+
+	modOpt := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt)
+
+	rcvBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{
+		Min:     4 * 1024,
+		Default: 512 * 1024,
+		Max:     4 * 1024 * 1024,
+	}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBufOpt)
+
+	sndBufOpt := tcpip.TCPSendBufferSizeRangeOption{
+		Min:     4 * 1024,
+		Default: 512 * 1024,
+		Max:     4 * 1024 * 1024,
+	}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBufOpt)
+
+	ep := channel.New(2048, uint32(cfg.MTU), "")
 	if tcpErr := s.CreateNIC(defaultNICID, ep); tcpErr != nil {
 		s.Close()
 		return nil, fmt.Errorf("tun2socks: CreateNIC: %s", tcpErr)
@@ -104,7 +124,7 @@ func StartTUN(parentCtx context.Context, cfg TunConfig) (*Bridge, error) {
 		cancel: cancel,
 	}
 
-	tcpFwd := tcp.NewForwarder(s, 0, 1024, b.handleTCPForward)
+	tcpFwd := tcp.NewForwarder(s, 1024*1024, 2048, b.handleTCPForward)
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	udpFwd := udp.NewForwarder(s, b.handleUDPForward)
@@ -194,6 +214,8 @@ func (b *Bridge) handleTCPForward(r *tcp.ForwarderRequest) {
 			return
 		}
 		r.Complete(false)
+		// Disable Nagle's algorithm so interactive Telegram MTProto packets & TLS handshakes flush immediately!
+		ep.SocketOptions().SetDelayOption(false)
 		ep.SocketOptions().SetKeepAlive(true)
 
 		localConn := gonet.NewTCPConn(&wq, ep)
@@ -211,13 +233,13 @@ func (b *Bridge) handleTCPForward(r *tcp.ForwarderRequest) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			cpBuf := make([]byte, 32*1024)
+			cpBuf := make([]byte, 64*1024)
 			_, _ = io.CopyBuffer(remoteStream, localConn, cpBuf)
 			_ = remoteStream.CloseWrite()
 		}()
 		go func() {
 			defer wg.Done()
-			cpBuf := make([]byte, 32*1024)
+			cpBuf := make([]byte, 64*1024)
 			_, _ = io.CopyBuffer(localConn, remoteStream, cpBuf)
 			_ = localConn.CloseWrite()
 		}()
@@ -240,7 +262,7 @@ func (b *Bridge) handleUDPForward(r *udp.ForwarderRequest) {
 		defer uconn.Close()
 		buf := make([]byte, 65535)
 		for {
-			_ = uconn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			_ = uconn.SetReadDeadline(time.Now().Add(60 * time.Second))
 			n, err := uconn.Read(buf)
 			if err != nil {
 				return
@@ -249,7 +271,7 @@ func (b *Bridge) handleUDPForward(r *udp.ForwarderRequest) {
 			copy(query, buf[:n])
 
 			go func(q []byte) {
-				ectx, cancel := context.WithTimeout(b.ctx, 8*time.Second)
+				ectx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 				resp, err := b.cfg.Engine.ExchangeUDP(ectx, target, q)
 				cancel()
 				if err != nil || len(resp) == 0 {

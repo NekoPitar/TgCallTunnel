@@ -112,15 +112,33 @@ func WarmupDNSCache(ctx context.Context, proxies []ProxyConfig) {
 	}
 }
 
+func tuneProxyConn(c net.Conn) net.Conn {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
+		_ = tc.SetReadBuffer(512 * 1024)
+		_ = tc.SetWriteBuffer(512 * 1024)
+	}
+	return c
+}
+
 func newCachingProxyDial(base dcs.DialFunc) dcs.DialFunc {
 	if base == nil {
-		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 15 * time.Second}
 		base = d.DialContext
+	}
+	dialTuned := func(ctx context.Context, network, target string) (net.Conn, error) {
+		c, err := base(ctx, network, target)
+		if err != nil {
+			return nil, err
+		}
+		return tuneProxyConn(c), nil
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil || net.ParseIP(host) != nil {
-			return base(ctx, network, addr)
+			return dialTuned(ctx, network, addr)
 		}
 
 		// 1. Prefer recently cached IP (<10m) immediately so VPN DNS switches never stall dials.
@@ -128,25 +146,25 @@ func newCachingProxyDial(base dcs.DialFunc) dcs.DialFunc {
 		entry, ok := proxyIPCache[host]
 		proxyIPCacheMu.RUnlock()
 		if ok && entry.ip != "" && time.Since(entry.updatedAt) < 10*time.Minute {
-			conn, derr := base(ctx, network, net.JoinHostPort(entry.ip, port))
+			conn, derr := dialTuned(ctx, network, net.JoinHostPort(entry.ip, port))
 			if derr == nil {
 				return conn, nil
 			}
 			// Cached IP failed -> try fresh DNS lookup in case proxy IP rotated.
 			if fresh, rerr := resolveAndCacheHost(ctx, host); rerr == nil && fresh != entry.ip {
-				return base(ctx, network, net.JoinHostPort(fresh, port))
+				return dialTuned(ctx, network, net.JoinHostPort(fresh, port))
 			}
 			return nil, derr
 		}
 
 		// 2. Otherwise resolve fresh and cache; fall back to stale cache if DNS fails.
 		if fresh, rerr := resolveAndCacheHost(ctx, host); rerr == nil {
-			return base(ctx, network, net.JoinHostPort(fresh, port))
+			return dialTuned(ctx, network, net.JoinHostPort(fresh, port))
 		}
 		if ok && entry.ip != "" {
-			return base(ctx, network, net.JoinHostPort(entry.ip, port))
+			return dialTuned(ctx, network, net.JoinHostPort(entry.ip, port))
 		}
-		return base(ctx, network, addr)
+		return dialTuned(ctx, network, addr)
 	}
 }
 

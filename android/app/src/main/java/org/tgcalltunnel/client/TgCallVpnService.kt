@@ -3,6 +3,7 @@ package org.tgcalltunnel.client
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 
@@ -55,6 +56,9 @@ class TgCallVpnService : VpnService() {
             .setMtu(mtu)
             .addAddress(ip, prefix)
             .addRoute("0.0.0.0", 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
 
         for (dns in dnsServers) {
             val clean = dns.trim()

@@ -67,26 +67,35 @@ type ServerPeer struct {
 	DCID     int    `json:"dc_id,omitempty"`
 }
 
-// PoolTuning holds runtime-configurable batching, rate-limit, pool, and hybrid file downlink settings.
+// PoolTuning holds runtime-configurable batching, rate-limit, call mode, pipelining, and hybrid file downlink settings.
 type PoolTuning struct {
 	ActivePairs          int     `json:"active_pairs"`
+	CallMode             string  `json:"call_mode,omitempty"` // "audio" or "video"
 	BatchIntervalMs      int     `json:"batch_interval_ms"`
 	MaxChunkBytes        int     `json:"max_chunk_bytes"`
 	MaxPPS               float64 `json:"max_pps"`
+	MaxInflight          int     `json:"max_inflight,omitempty"`
 	StreamWindowBytes    int     `json:"stream_window_bytes"`
 	HybridFileDownlink   bool    `json:"hybrid_file_downlink"`
 	HybridThresholdBytes int     `json:"hybrid_threshold_bytes"`
 	CallMaxLifetimeSec   int     `json:"call_max_lifetime_sec"`
 }
 
-// DefaultTuning returns conservative anti-FLOOD_WAIT defaults suitable for Telegram VoIP signaling.
+// IsVideoCall returns true when CallMode is configured to "video".
+func (t PoolTuning) IsVideoCall() bool {
+	return strings.EqualFold(strings.TrimSpace(t.CallMode), "video")
+}
+
+// DefaultTuning returns high-throughput, AIMD-protected defaults suitable for Telegram VoIP signaling.
 func DefaultTuning() PoolTuning {
 	return PoolTuning{
 		ActivePairs:          2,
-		BatchIntervalMs:      25,
-		MaxChunkBytes:        8192,
-		MaxPPS:               12.0,
-		StreamWindowBytes:    256 * 1024,
+		CallMode:             "audio",
+		BatchIntervalMs:      10,
+		MaxChunkBytes:        16384,
+		MaxPPS:               20.0,
+		MaxInflight:          6,
+		StreamWindowBytes:    1024 * 1024,
 		HybridFileDownlink:   false,
 		HybridThresholdBytes: 96 * 1024,
 		CallMaxLifetimeSec:   1800, // proactive rotation every 30 min if >0
@@ -99,7 +108,12 @@ func (t *PoolTuning) Normalize() {
 	if t.ActivePairs <= 0 {
 		t.ActivePairs = def.ActivePairs
 	}
-	if t.BatchIntervalMs < 5 {
+	if strings.EqualFold(strings.TrimSpace(t.CallMode), "video") {
+		t.CallMode = "video"
+	} else {
+		t.CallMode = "audio"
+	}
+	if t.BatchIntervalMs < 2 {
 		t.BatchIntervalMs = def.BatchIntervalMs
 	}
 	if t.MaxChunkBytes < 512 {
@@ -111,7 +125,17 @@ func (t *PoolTuning) Normalize() {
 	if t.MaxPPS <= 0 {
 		t.MaxPPS = def.MaxPPS
 	}
-	if t.StreamWindowBytes < 32*1024 {
+	if t.MaxInflight <= 0 {
+		if t.CallMode == "video" {
+			t.MaxInflight = 8
+		} else {
+			t.MaxInflight = def.MaxInflight
+		}
+	}
+	if t.MaxInflight > 16 {
+		t.MaxInflight = 16
+	}
+	if t.StreamWindowBytes < 64*1024 {
 		t.StreamWindowBytes = def.StreamWindowBytes
 	}
 	if t.HybridThresholdBytes < 16*1024 {

@@ -41,6 +41,7 @@ type RuntimeConfig struct {
 
 type liveStatsPayload struct {
 	Connected   bool                      `json:"connected"`
+	CallMode    string                    `json:"call_mode,omitempty"`
 	RxBps       int64                     `json:"rx_bps"`
 	TxBps       int64                     `json:"tx_bps"`
 	BytesRx     int64                     `json:"bytes_rx"`
@@ -90,7 +91,7 @@ func main() {
 		modeFlag     = flag.String("mode", "", "Режим работы: socks | tunfd | both")
 		socksFlag    = flag.String("socks", "127.0.0.1:1080", "Адрес локального SOCKS5-сервера")
 		tunSockFlag  = flag.String("tun-fd-sock", "", "Имя abstract Unix-сокета (@...) для приёма TUN fd от Android")
-		tunMTUFlag   = flag.Int("mtu", 1380, "MTU TUN-интерфейса")
+		tunMTUFlag   = flag.Int("mtu", 1500, "MTU TUN-интерфейса")
 	)
 	flag.Parse()
 
@@ -391,8 +392,10 @@ func main() {
 		}()
 	}
 
-	log.Printf("[POOL] Запуск фермы аккаунтов: клиентских=%d, серверных=%d, целевых активных пар=%d",
-		len(allClients), len(rtCfg.Bundle.ServerPeers), rtCfg.Bundle.Tuning.ActivePairs)
+	log.Printf("[POOL] Запуск фермы аккаунтов: клиентских=%d, серверных=%d, активных пар=%d, режим=%s, inflight=%d, chunk=%dБ, pps=%.0f",
+		len(allClients), len(rtCfg.Bundle.ServerPeers), rtCfg.Bundle.Tuning.ActivePairs,
+		rtCfg.Bundle.Tuning.CallMode, rtCfg.Bundle.Tuning.MaxInflight,
+		rtCfg.Bundle.Tuning.MaxChunkBytes, rtCfg.Bundle.Tuning.MaxPPS)
 	pm.Start()
 
 	wg.Add(1)
@@ -464,6 +467,7 @@ func runTelemetryLoop(ctx context.Context, pm *pool.PoolManager) {
 
 			emitEvent("STATS", liveStatsPayload{
 				Connected:   snap.Active > 0,
+				CallMode:    snap.CallMode,
 				RxBps:       rxRate,
 				TxBps:       txRate,
 				BytesRx:     snap.BytesRx,
@@ -521,7 +525,7 @@ func buildRuntimeConfig(
 	mtuFlag int,
 ) (*RuntimeConfig, error) {
 	var rt RuntimeConfig
-	rt.TunMTU = 1380
+	rt.TunMTU = 1500
 	rt.Bundle.Tuning = tgsession.DefaultTuning()
 
 	if configPath != "" {

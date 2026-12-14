@@ -565,6 +565,56 @@ fun AccountsConfigScreen() {
                         fontWeight = FontWeight.SemiBold
                     )
 
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = config.maxPps == 20.0 && config.maxChunkBytes == 16384 && config.batchIntervalMs == 10,
+                            onClick = {
+                                AppRepository.updateConfig(context) {
+                                    it.copy(
+                                        batchIntervalMs = 10,
+                                        maxChunkBytes = 16384,
+                                        maxPps = 20.0,
+                                        maxInflight = if (it.callMode == "video") 8 else 6
+                                    )
+                                }
+                            },
+                            label = { Text("Баланс") }
+                        )
+                        FilterChip(
+                            selected = config.maxPps >= 28.0 && config.maxChunkBytes >= 24576,
+                            onClick = {
+                                AppRepository.updateConfig(context) {
+                                    it.copy(
+                                        batchIntervalMs = 6,
+                                        maxChunkBytes = 24576,
+                                        maxPps = 30.0,
+                                        maxInflight = 10
+                                    )
+                                }
+                            },
+                            label = { Text("Максимум") }
+                        )
+                        FilterChip(
+                            selected = config.maxPps <= 12.0 && config.maxChunkBytes <= 8192,
+                            onClick = {
+                                AppRepository.updateConfig(context) {
+                                    it.copy(
+                                        batchIntervalMs = 20,
+                                        maxChunkBytes = 8192,
+                                        maxPps = 12.0,
+                                        maxInflight = 4
+                                    )
+                                }
+                            },
+                            label = { Text("Щадящий") }
+                        )
+                    }
+                    Text(
+                        "Параметры скорости и гибридного режима автоматически синхронизируются с VPS при подключении.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = activePairsText,
@@ -583,7 +633,7 @@ fun AccountsConfigScreen() {
                             value = batchMsText,
                             onValueChange = { v ->
                                 batchMsText = v
-                                v.toIntOrNull()?.takeIf { it in 5..200 }?.let { ms ->
+                                v.toIntOrNull()?.takeIf { it in 2..200 }?.let { ms ->
                                     AppRepository.updateConfig(context) { it.copy(batchIntervalMs = ms) }
                                 }
                             },
@@ -622,6 +672,21 @@ fun AccountsConfigScreen() {
                             modifier = Modifier.weight(1f)
                         )
                     }
+
+                    var maxInflightText by remember(config.maxInflight) { mutableStateOf(config.maxInflight.toString()) }
+                    OutlinedTextField(
+                        value = maxInflightText,
+                        onValueChange = { v ->
+                            maxInflightText = v
+                            v.toIntOrNull()?.takeIf { it in 1..16 }?.let { inf ->
+                                AppRepository.updateConfig(context) { it.copy(maxInflight = inf) }
+                            }
+                        },
+                        label = { Text("Параллельных RPC (In-flight, 1–16)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     // Hybrid File Downlink Accelerator toggle
                     Row(

@@ -75,6 +75,33 @@ object TunnelController {
         }
     }
 
+    /**
+     * Switches between "audio" and "video" call modes.
+     * If the tunnel is currently active, seamlessly reconnects in the newly selected call mode.
+     */
+    fun switchCallMode(context: Context, targetMode: String) {
+        val normalized = if (targetMode == "video") "video" else "audio"
+        val app = context.applicationContext
+        AppRepository.ensureLoaded(app)
+        val prevMode = AppRepository.config.value.callMode
+        if (prevMode == normalized) return
+
+        AppRepository.updateConfig(app) { cur ->
+            val nextInf = when {
+                normalized == "video" && cur.maxInflight < 8 -> 8
+                normalized == "audio" && cur.maxInflight == 8 -> 6
+                else -> cur.maxInflight
+            }
+            cur.copy(callMode = normalized, maxInflight = nextInf)
+        }
+
+        val st = AppRepository.stats.value.status
+        if (st == "CONNECTED" || st == "CONNECTING") {
+            val label = if (normalized == "video") "Видеозвонок" else "Аудиозвонок"
+            restartForNetworkChange(app, "переключение режима -> $label")
+        }
+    }
+
     private suspend fun startInternal(app: Context) = mutex.withLock {
         if (goProcess?.isAlive == true) return@withLock
 
@@ -100,6 +127,7 @@ object TunnelController {
         AppRepository.updateStats {
             LiveTunnelStats(
                 status = "CONNECTING",
+                callMode = cfg.callMode,
                 totalPairs = minOf(cfg.clientSessions.size, cfg.serverPeers.size)
             )
         }
@@ -128,7 +156,8 @@ object TunnelController {
             return@withLock
         }
 
-        AppRepository.appendLog("[ЯДРО] Запуск ${bin.name} (режим=${if (isVpnMode) "VPN TUN" else "SOCKS5 127.0.0.1:${cfg.localSocksPort}"})...")
+        val callModeLabel = if (cfg.callMode == "video") "Видеозвонок" else "Аудиозвонок"
+        AppRepository.appendLog("[ЯДРО] Запуск ${bin.name} (режим=${if (isVpnMode) "VPN TUN" else "SOCKS5 127.0.0.1:${cfg.localSocksPort}"}, звонок=$callModeLabel)...")
         val proc = try {
             ProcessBuilder(bin.absolutePath, "-config", rtFile.absolutePath)
                 .directory(app.filesDir)
@@ -195,7 +224,7 @@ object TunnelController {
             val obj = JSONObject(jsonPayload)
             val ip = obj.optString("ip", "10.255.0.2")
             val prefix = obj.optInt("prefix", 32)
-            val mtu = obj.optInt("mtu", 1380)
+            val mtu = obj.optInt("mtu", 1500)
 
             val cfg = AppRepository.config.value
             val userDns = cfg.dnsCsv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -249,6 +278,7 @@ object TunnelController {
             AppRepository.updateStats { prev ->
                 prev.copy(
                     status = if (active > 0) "CONNECTED" else "CONNECTING",
+                    callMode = obj.optString("call_mode", prev.callMode).ifBlank { prev.callMode },
                     rxBps = obj.optLong("rx_bps", 0L),
                     txBps = obj.optLong("tx_bps", 0L),
                     bytesRx = obj.optLong("bytes_rx", 0L),

@@ -27,4 +27,9 @@ func TestClassifyErrorPeerFloodAndOthers(t *testing.T) {
 	if kind4 != ErrAccountDead {
 		t.Fatalf("expected ErrAccountDead, got %v", kind4)
 	}
+
+	kind5, _ := ClassifyError(tgerr.New(400, "INPUT_REQUEST_TOO_LONG"))
+	if kind5 != ErrChunkTooLarge {
+		t.Fatalf("expected ErrChunkTooLarge, got %v", kind5)
+	}
 }

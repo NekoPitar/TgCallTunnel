@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 
@@ -37,8 +38,10 @@ func (m *mockCall) Discard(_ context.Context) error {
 	return nil
 }
 
-func (m *mockCall) Done() <-chan struct{} { return m.doneCh }
-func (m *mockCall) API() *tg.Client       { return nil }
+func (m *mockCall) Done() <-chan struct{}        { return m.doneCh }
+func (m *mockCall) API() *tg.Client              { return nil }
+func (m *mockCall) Client() *telegram.Client     { return nil }
+func (m *mockCall) LookupFileRef(_ int64) []byte { return nil }
 func (m *mockCall) UploadHybridBlock(_ context.Context, _ []byte, _ [12]byte) (proto.FileRefPayload, error) {
 	return proto.FileRefPayload{}, errors.New("not used")
 }

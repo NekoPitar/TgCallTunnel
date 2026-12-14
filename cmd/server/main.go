@@ -400,6 +400,19 @@ func loadOrInitConfig(path string, autoCreate bool) (*ServerConfig, error) {
 	if cfg.ClientSessionsDir == "" {
 		cfg.ClientSessionsDir = filepath.Join(filepath.Dir(path), "client_sessions")
 	}
+	// Seamlessly upgrade legacy v1.1.4 conservative defaults (25ms / 8KB / 12pps / 256KB) to high-speed defaults!
+	if cfg.Tuning.BatchIntervalMs == 25 &&
+		cfg.Tuning.MaxChunkBytes == 8192 &&
+		cfg.Tuning.MaxPPS == 12.0 &&
+		cfg.Tuning.StreamWindowBytes == 262144 {
+		def := tgsession.DefaultTuning()
+		cfg.Tuning.BatchIntervalMs = def.BatchIntervalMs
+		cfg.Tuning.MaxChunkBytes = def.MaxChunkBytes
+		cfg.Tuning.MaxPPS = def.MaxPPS
+		cfg.Tuning.MaxInflight = def.MaxInflight
+		cfg.Tuning.StreamWindowBytes = def.StreamWindowBytes
+		_ = saveConfig(path, &cfg)
+	}
 	cfg.Tuning.Normalize()
 	return &cfg, nil
 }
@@ -516,8 +529,8 @@ func cmdRun(args []string) {
 	log.Println("[SERVER] ══════════════════════════════════════════════════")
 	log.Printf("[SERVER] TgCallTunnel Server запущен (config=%s)", *cfgPath)
 	log.Printf("[SERVER] Загружено серверных сессий: %d (папка: %s)", len(sessions), cfg.SessionsDir)
-	log.Printf("[SERVER] Батчинг: %d мс | MaxChunk: %d Б | MaxPPS: %.1f | HybridFile: %v (>%d КБ)",
-		cfg.Tuning.BatchIntervalMs, cfg.Tuning.MaxChunkBytes, cfg.Tuning.MaxPPS,
+	log.Printf("[SERVER] Батчинг: %d мс | MaxChunk: %d Б | MaxPPS: %.1f | Inflight: %d | ARQ v2 | HybridFile: %v (>%d КБ)",
+		cfg.Tuning.BatchIntervalMs, cfg.Tuning.MaxChunkBytes, cfg.Tuning.MaxPPS, cfg.Tuning.MaxInflight,
 		cfg.Tuning.HybridFileDownlink, cfg.Tuning.HybridThresholdBytes/1024)
 	log.Println("[SERVER] ══════════════════════════════════════════════════")
 

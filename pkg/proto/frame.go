@@ -29,19 +29,65 @@ const (
 	FrameHeaderSize = 9 // Type(1) + StreamID(4) + Len(4)
 	MaxFramePayload = 4 * 1024 * 1024
 
+	// ReliableMagic distinguishes ARQ v2 packets (18-byte SACK header + batch) from legacy v1 batches (0x01..0x0B).
+	ReliableMagic      byte = 0xF0
+	ReliableHeaderSize      = 18 // Magic(1) + Flags(1) + PktSeq(4) + AckSeq(4) + SackMask(8)
+
+	ReliableFlagHasData byte = 0x01
+	ReliableFlagAckOnly byte = 0x02
+
 	AddrIPv4   byte = 0x01
 	AddrDomain byte = 0x03
 	AddrIPv6   byte = 0x04
 )
 
-// IsPriority returns true for interactive control frames that should bypass bulk data queues.
+// IsPriority returns true for interactive control and DNS/UDP frames that should bypass bulk data queues.
 func (t FrameType) IsPriority() bool {
 	switch t {
-	case FrameOpen, FrameOpenAck, FrameFin, FrameRst, FrameWinAck, FramePing, FramePong, FrameFileRef, FrameHello:
+	case FrameOpen, FrameOpenAck, FrameFin, FrameRst, FrameWinAck, FrameUDPDgram, FramePing, FramePong, FrameFileRef, FrameHello:
 		return true
 	default:
 		return false
 	}
+}
+
+// ReliablePacket wraps a batch of frames with cluster-level monotonic sequencing and piggybacked SACK.
+type ReliablePacket struct {
+	Flags    byte
+	PktSeq   uint32
+	AckSeq   uint32
+	SackMask uint64
+	Body     []byte
+}
+
+// EncodeReliablePacket serializes a v2 reliable packet envelope.
+func EncodeReliablePacket(p ReliablePacket) []byte {
+	out := make([]byte, ReliableHeaderSize+len(p.Body))
+	out[0] = ReliableMagic
+	out[1] = p.Flags
+	binary.BigEndian.PutUint32(out[2:6], p.PktSeq)
+	binary.BigEndian.PutUint32(out[6:10], p.AckSeq)
+	binary.BigEndian.PutUint64(out[10:18], p.SackMask)
+	copy(out[18:], p.Body)
+	return out
+}
+
+// DecodeReliablePacket checks whether buf is a v2 reliable packet and unpacks its header and body.
+// Returns (pkt, true, nil) for v2 packets, or (zero, false, nil) for legacy v1 batches.
+func DecodeReliablePacket(buf []byte) (ReliablePacket, bool, error) {
+	if len(buf) == 0 || buf[0] != ReliableMagic {
+		return ReliablePacket{}, false, nil
+	}
+	if len(buf) < ReliableHeaderSize {
+		return ReliablePacket{}, true, errors.New("proto: truncated reliable packet header")
+	}
+	return ReliablePacket{
+		Flags:    buf[1],
+		PktSeq:   binary.BigEndian.Uint32(buf[2:6]),
+		AckSeq:   binary.BigEndian.Uint32(buf[6:10]),
+		SackMask: binary.BigEndian.Uint64(buf[10:18]),
+		Body:     buf[18:],
+	}, true, nil
 }
 
 // Frame represents a single multiplexed frame inside an encrypted batch.
@@ -284,3 +330,80 @@ func DecodeFileRefPayload(b []byte) (FileRefPayload, error) {
 	copy(r.FileReference, b[42:42+refLen])
 	return r, nil
 }
+
+const (
+	HelloVersionV2       byte = 0x02
+	HelloFlagHybrid      byte = 0x01
+	HelloFlagVideo       byte = 0x02
+	HelloV2PayloadLength      = 32
+)
+
+// HelloPayload carries the client cluster ID and (optionally in v2) live client tuning parameters
+// so the VPS server dynamically matches the client's speed preset, video call mode, and hybrid downlink toggle.
+type HelloPayload struct {
+	ClusterID            uint64
+	HasTuning            bool
+	HybridFileDownlink   bool
+	VideoCall            bool
+	BatchIntervalMs      uint16
+	MaxChunkBytes        uint32
+	MaxPPS               float64
+	MaxInflight          uint16
+	StreamWindowBytes    uint32
+	HybridThresholdBytes uint32
+}
+
+// EncodeHelloPayload serializes a v2 FrameHello payload (bytes [0:8] remain ClusterID for v1 backwards compatibility).
+func EncodeHelloPayload(h HelloPayload) []byte {
+	if !h.HasTuning {
+		var out [8]byte
+		binary.BigEndian.PutUint64(out[:], h.ClusterID)
+		return out[:]
+	}
+	out := make([]byte, HelloV2PayloadLength)
+	binary.BigEndian.PutUint64(out[0:8], h.ClusterID)
+	out[8] = HelloVersionV2
+	var flags byte
+	if h.HybridFileDownlink {
+		flags |= HelloFlagHybrid
+	}
+	if h.VideoCall {
+		flags |= HelloFlagVideo
+	}
+	out[9] = flags
+	binary.BigEndian.PutUint16(out[10:12], h.BatchIntervalMs)
+	binary.BigEndian.PutUint32(out[12:16], h.MaxChunkBytes)
+	ppsX10 := uint16(h.MaxPPS * 10.0)
+	if ppsX10 == 0 && h.MaxPPS > 0 {
+		ppsX10 = 10
+	}
+	binary.BigEndian.PutUint16(out[16:18], ppsX10)
+	binary.BigEndian.PutUint16(out[18:20], h.MaxInflight)
+	binary.BigEndian.PutUint32(out[20:24], h.StreamWindowBytes)
+	binary.BigEndian.PutUint32(out[24:28], h.HybridThresholdBytes)
+	return out
+}
+
+// DecodeHelloPayload parses either a legacy 8-byte v1 FrameHello or a 32-byte v2 FrameHello.
+func DecodeHelloPayload(b []byte) (HelloPayload, error) {
+	if len(b) < 8 {
+		return HelloPayload{}, errors.New("proto: short FrameHello payload")
+	}
+	h := HelloPayload{
+		ClusterID: binary.BigEndian.Uint64(b[0:8]),
+	}
+	if len(b) >= HelloV2PayloadLength && b[8] == HelloVersionV2 {
+		h.HasTuning = true
+		flags := b[9]
+		h.HybridFileDownlink = (flags & HelloFlagHybrid) != 0
+		h.VideoCall = (flags & HelloFlagVideo) != 0
+		h.BatchIntervalMs = binary.BigEndian.Uint16(b[10:12])
+		h.MaxChunkBytes = binary.BigEndian.Uint32(b[12:16])
+		h.MaxPPS = float64(binary.BigEndian.Uint16(b[16:18])) / 10.0
+		h.MaxInflight = binary.BigEndian.Uint16(b[18:20])
+		h.StreamWindowBytes = binary.BigEndian.Uint32(b[20:24])
+		h.HybridThresholdBytes = binary.BigEndian.Uint32(b[24:28])
+	}
+	return h, nil
+}
+

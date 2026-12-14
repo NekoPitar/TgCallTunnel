@@ -28,12 +28,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BatteryAlert
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -114,9 +116,14 @@ fun HomeScreen(
                         isConnecting -> StatusColors.Connecting
                         else -> MaterialTheme.colorScheme.outline
                     }
+                    val activeCallLabel = if ((if (isRunning) stats.callMode else config.callMode) == "video") {
+                        "ВИДЕОЗВОНОК"
+                    } else {
+                        "АУДИОЗВОНОК"
+                    }
                     val statusLabel = when {
-                        isConnected -> "ПОДКЛЮЧЕНО"
-                        isConnecting -> "УСТАНОВКА ЗВОНКА..."
+                        isConnected -> "ПОДКЛЮЧЕНО · $activeCallLabel"
+                        isConnecting -> "УСТАНОВКА ($activeCallLabel)..."
                         else -> "ОТКЛЮЧЕНО"
                     }
 
@@ -191,6 +198,33 @@ fun HomeScreen(
                                 AppRepository.updateConfig(context) { it.copy(connectionMode = "socks") }
                             },
                             label = { Text("SOCKS5 (127.0.0.1:${config.localSocksPort})") }
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+
+                    // Call Mode Selector (Audio Call vs Video Call — switchable anytime, even live!)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = config.callMode != "video",
+                            enabled = true,
+                            onClick = { TunnelController.switchCallMode(context, "audio") },
+                            leadingIcon = {
+                                Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("Аудиозвонок") }
+                        )
+                        FilterChip(
+                            selected = config.callMode == "video",
+                            enabled = true,
+                            onClick = { TunnelController.switchCallMode(context, "video") },
+                            leadingIcon = {
+                                Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("Видеозвонок") }
                         )
                     }
                 }

@@ -40,7 +40,12 @@ class TunnelForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var screenReceiver: BroadcastReceiver? = null
     private val underlyingNetworks = mutableSetOf<Network>()
-    private var lastNetworkTag = ""
+    @Volatile
+    private var primaryNetwork: Network? = null
+    @Volatile
+    private var primaryTransport: String = ""
+    @Volatile
+    private var lastTunnelStartMs: Long = 0L
     private var screenOffTimestamp = 0L
 
     override fun onCreate() {
@@ -58,6 +63,7 @@ class TunnelForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
+                lastTunnelStartMs = System.currentTimeMillis()
                 promoteForeground(buildNotification("Запуск MTProto-туннеля..."))
                 acquireLocks()
                 TunnelController.start(applicationContext)
@@ -82,14 +88,15 @@ class TunnelForegroundService : Service() {
                     }
                     continue
                 }
+                val modeTag = if (st.callMode == "video") "Видео" else "Аудио"
                 val text = if (st.status == "CONNECTED") {
-                    "↓${formatBytesRate(st.rxBps)} ↑${formatBytesRate(st.txBps)} · Пары: ${st.activePairs}/${st.totalPairs} · ${st.pingMs} мс"
+                    "↓${formatBytesRate(st.rxBps)} ↑${formatBytesRate(st.txBps)} · $modeTag · ${st.pingMs} мс"
                 } else {
-                    "Установка звонка через MTProxy..."
+                    "Установка звонка ($modeTag) через MTProxy..."
                 }
                 if (text != lastText) {
                     lastText = text
-                    promoteForeground(buildNotification(text))
+                    getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, buildNotification(text))
                 }
                 delay(1500)
             }
@@ -111,22 +118,57 @@ class TunnelForegroundService : Service() {
         connectivityManager = cm
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                underlyingNetworks.add(network)
-                checkNetworkTransition(network)
+                val newType = transportTypeOf(network)
+                val hadPrimary: Network?
+                val oldType: String
+                synchronized(underlyingNetworks) {
+                    underlyingNetworks.add(network)
+                    hadPrimary = primaryNetwork
+                    oldType = primaryTransport
+                    if (primaryNetwork == null) {
+                        primaryNetwork = network
+                        primaryTransport = newType
+                    } else if (newType == "WIFI" && oldType == "CELL") {
+                        // Prefer newly connected Wi-Fi over cellular
+                        primaryNetwork = network
+                        primaryTransport = newType
+                    }
+                }
+                // Only restart if we actually recovered from total network loss or switched CELL -> WIFI
+                val switched = (hadPrimary == null && oldType.isNotEmpty()) ||
+                    (hadPrimary != null && hadPrimary != network && newType == "WIFI" && oldType == "CELL")
+                if (switched) {
+                    scheduleNetworkRestart("смена сети -> $newType")
+                }
             }
 
             override fun onLost(network: Network) {
-                underlyingNetworks.remove(network)
-                if (underlyingNetworks.isEmpty() && AppRepository.stats.value.status != "DISCONNECTED") {
+                var fallbackNet: Network? = null
+                var fallbackType = ""
+                var lostPrimary = false
+                synchronized(underlyingNetworks) {
+                    underlyingNetworks.remove(network)
+                    if (primaryNetwork == network) {
+                        lostPrimary = true
+                        primaryNetwork = null
+                        fallbackNet = underlyingNetworks.firstOrNull()
+                        if (fallbackNet != null) {
+                            fallbackType = transportTypeOf(fallbackNet!!)
+                            primaryNetwork = fallbackNet
+                            primaryTransport = fallbackType
+                        }
+                    }
+                }
+                if (!lostPrimary || AppRepository.stats.value.status == "DISCONNECTED") return
+                if (fallbackNet != null) {
+                    scheduleNetworkRestart("переключение сети -> $fallbackType")
+                } else {
                     AppRepository.appendLog("[СЕТЬ] Базовая сеть потеряна — ожидание восстановления связи...")
                 }
             }
-
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                if (network in underlyingNetworks) {
-                    checkNetworkTransition(network)
-                }
-            }
+            // IMPORTANT: Do NOT trigger restarts in onCapabilitiesChanged!
+            // Android fires onCapabilitiesChanged every 15-30s for signal strength / link speed telemetry
+            // across both Wi-Fi and Cellular, which would otherwise cause periodic 30s VPN drops.
         }
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -138,29 +180,26 @@ class TunnelForegroundService : Service() {
         }
     }
 
-    private fun checkNetworkTransition(network: Network) {
-        val cm = connectivityManager ?: return
-        val caps = cm.getNetworkCapabilities(network) ?: return
-        val type = when {
+    private fun transportTypeOf(network: Network): String {
+        val caps = connectivityManager?.getNetworkCapabilities(network) ?: return "OTHER"
+        return when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELL"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETH"
             else -> "OTHER"
         }
-        val tag = "$network:$type"
-        if (lastNetworkTag.isEmpty()) {
-            lastNetworkTag = tag
-            return
-        }
-        if (tag == lastNetworkTag) return
-        lastNetworkTag = tag
+    }
 
+    private fun scheduleNetworkRestart(reason: String) {
         if (AppRepository.stats.value.status == "DISCONNECTED") return
+        if (System.currentTimeMillis() - lastTunnelStartMs < 15_000L) return
         netRecoveryJob?.cancel()
         netRecoveryJob = TunnelController.scope.launch {
             delay(3000)
-            if (AppRepository.stats.value.status != "DISCONNECTED" && underlyingNetworks.isNotEmpty()) {
-                TunnelController.restartForNetworkChange(applicationContext, "смена сети -> $type")
+            val hasNet = synchronized(underlyingNetworks) { underlyingNetworks.isNotEmpty() }
+            if (AppRepository.stats.value.status != "DISCONNECTED" && hasNet) {
+                lastTunnelStartMs = System.currentTimeMillis()
+                TunnelController.restartForNetworkChange(applicationContext, reason)
             }
         }
     }
