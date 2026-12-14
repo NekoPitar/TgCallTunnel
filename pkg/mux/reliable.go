@@ -14,7 +14,7 @@ import (
 const (
 	reliableMaxInflight  = 256
 	reliableSoftInflight = 192
-	reliableMaxRetries   = 15
+	reliableMaxRetries   = 45
 	delayedAckThreshold  = 4
 	delayedAckInterval   = 40 * time.Millisecond
 	fastRetransmitSacks  = 3
@@ -29,6 +29,21 @@ type inflightPkt struct {
 	sacksAfter int
 }
 
+// ReliableDiag summarizes ARQ link health for periodic diagnostic logs.
+type ReliableDiag struct {
+	NextSendSeq   uint32
+	HighestAcked  uint32
+	Inflight      int
+	Backpressured bool
+	Retransmits   int64
+	Duplicates    int64
+	Expired       int64
+	RcvNext       uint32
+	SackMask      uint64
+	FarCount      int
+	SrttMs        int64
+}
+
 // ReliableLink implements a lightweight cluster-level ARQ (SACK + Fast Retransmit + adaptive RTO)
 // over unreliable / out-of-order Telegram call signaling updates.
 //
@@ -36,13 +51,14 @@ type inflightPkt struct {
 // ephemeral update drops, pipelined out-of-order RPCs, or mid-stream call redials is
 // transparently recovered without stalling or resetting TCP streams.
 type ReliableLink struct {
-	sendRaw func(packet []byte, isRetransmit bool) error
+	sendRaw  func(packet []byte, isRetransmit bool) error
+	onExpire func(seq uint32, retries int)
 
-	mu             sync.Mutex
-	nextSendSeq    uint32
-	inflight       map[uint32]*inflightPkt
-	highestAcked   uint32
-	srtt           time.Duration
+	mu           sync.Mutex
+	nextSendSeq  uint32
+	inflight     map[uint32]*inflightPkt
+	highestAcked uint32
+	srtt         time.Duration
 
 	// Receive tracking (for cumulative ACK + 64-bit SACK + deduplication)
 	rcvNext        uint32
@@ -55,6 +71,7 @@ type ReliableLink struct {
 	// Telemetry
 	Retransmits atomic.Int64
 	Duplicates  atomic.Int64
+	Expired     atomic.Int64
 }
 
 // NewReliableLink creates a cluster-level ARQ link.
@@ -67,6 +84,13 @@ func NewReliableLink(sendRaw func(packet []byte, isRetransmit bool) error) *Reli
 		srtt:        350 * time.Millisecond,
 		farReceived: make(map[uint32]struct{}),
 	}
+}
+
+// SetOnExpire registers an optional diagnostic callback invoked if an unacked packet ever exhausts all retries.
+func (r *ReliableLink) SetOnExpire(fn func(seq uint32, retries int)) {
+	r.mu.Lock()
+	r.onExpire = fn
+	r.mu.Unlock()
 }
 
 // SetSendRaw updates the raw packet sender callback (useful during Engine/Pool initialization).
@@ -444,6 +468,25 @@ func (r *ReliableLink) StateSnapshot() (rcvNext uint32, sackMask uint64, infligh
 	return r.rcvNext, r.sackMask, len(r.inflight), len(r.farReceived)
 }
 
+// Diagnostics returns a full ARQ state snapshot for periodic diagnostic logs.
+func (r *ReliableLink) Diagnostics() ReliableDiag {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return ReliableDiag{
+		NextSendSeq:   r.nextSendSeq,
+		HighestAcked:  r.highestAcked,
+		Inflight:      len(r.inflight),
+		Backpressured: len(r.inflight) >= reliableSoftInflight,
+		Retransmits:   r.Retransmits.Load(),
+		Duplicates:    r.Duplicates.Load(),
+		Expired:       r.Expired.Load(),
+		RcvNext:       r.rcvNext,
+		SackMask:      r.sackMask,
+		FarCount:      len(r.farReceived),
+		SrttMs:        r.srtt.Milliseconds(),
+	}
+}
+
 func (r *ReliableLink) buildAckOnlyLocked() []byte {
 	r.ackPending = false
 	r.unackedRxCount = 0
@@ -470,13 +513,21 @@ func (r *ReliableLink) Run(ctx context.Context) {
 	}
 }
 
+type retxItem struct {
+	seq uint32
+	pkt []byte
+}
+
 func (r *ReliableLink) tick(now time.Time) {
-	var toRetransmit [][]byte
+	var toRetransmit []retxItem
+	var expiredSeqs []uint32
 	var pureAck []byte
 	var sendFn func([]byte, bool) error
+	var expireFn func(uint32, int)
 
 	r.mu.Lock()
 	sendFn = r.sendRaw
+	expireFn = r.onExpire
 
 	// Compute adaptive RTO = clamp(2*srtt + 150ms, 450ms, 3000ms)
 	baseRTO := r.srtt*2 + 150*time.Millisecond
@@ -491,6 +542,8 @@ func (r *ReliableLink) tick(now time.Time) {
 	for seq, p := range r.inflight {
 		if p.retries >= reliableMaxRetries {
 			delete(r.inflight, seq)
+			r.Expired.Add(1)
+			expiredSeqs = append(expiredSeqs, seq)
 			continue
 		}
 		shift := p.retries
@@ -511,19 +564,20 @@ func (r *ReliableLink) tick(now time.Time) {
 		if len(due) > 6 {
 			due = due[:6]
 		}
-		toRetransmit = make([][]byte, 0, len(due))
+		toRetransmit = make([]retxItem, 0, len(due))
 		for _, p := range due {
 			p.lastSent = now
-			p.retries++
 			p.sacksAfter = 0
-			r.Retransmits.Add(1)
-			toRetransmit = append(toRetransmit, proto.EncodeReliablePacket(proto.ReliablePacket{
-				Flags:    proto.ReliableFlagHasData,
-				PktSeq:   p.seq,
-				AckSeq:   r.rcvNext,
-				SackMask: r.sackMask,
-				Body:     p.body,
-			}))
+			toRetransmit = append(toRetransmit, retxItem{
+				seq: p.seq,
+				pkt: proto.EncodeReliablePacket(proto.ReliablePacket{
+					Flags:    proto.ReliableFlagHasData,
+					PktSeq:   p.seq,
+					AckSeq:   r.rcvNext,
+					SackMask: r.sackMask,
+					Body:     p.body,
+				}),
+			})
 		}
 		r.ackPending = false
 		r.unackedRxCount = 0
@@ -532,11 +586,30 @@ func (r *ReliableLink) tick(now time.Time) {
 	}
 	r.mu.Unlock()
 
+	if expireFn != nil {
+		for _, s := range expiredSeqs {
+			expireFn(s, reliableMaxRetries)
+		}
+	}
+
 	if sendFn == nil {
 		return
 	}
-	for _, pkt := range toRetransmit {
-		_ = sendFn(pkt, true)
+	var sentSeqs []uint32
+	for _, it := range toRetransmit {
+		if err := sendFn(it.pkt, true); err == nil {
+			r.Retransmits.Add(1)
+			sentSeqs = append(sentSeqs, it.seq)
+		}
+	}
+	if len(sentSeqs) > 0 {
+		r.mu.Lock()
+		for _, s := range sentSeqs {
+			if p, ok := r.inflight[s]; ok {
+				p.retries++
+			}
+		}
+		r.mu.Unlock()
 	}
 	if pureAck != nil {
 		_ = sendFn(pureAck, false)

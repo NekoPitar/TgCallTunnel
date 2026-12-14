@@ -400,11 +400,16 @@ func loadOrInitConfig(path string, autoCreate bool) (*ServerConfig, error) {
 	if cfg.ClientSessionsDir == "" {
 		cfg.ClientSessionsDir = filepath.Join(filepath.Dir(path), "client_sessions")
 	}
-	// Seamlessly upgrade legacy v1.1.4 conservative defaults (25ms / 8KB / 12pps / 256KB) to high-speed defaults!
-	if cfg.Tuning.BatchIntervalMs == 25 &&
+	// Seamlessly upgrade legacy v1.1.4 (25ms/8KB/12pps) or aggressive v1.2.0 (10ms/16KB/20pps/6) defaults to stable v1.2.1 defaults!
+	isV114Default := cfg.Tuning.BatchIntervalMs == 25 &&
 		cfg.Tuning.MaxChunkBytes == 8192 &&
 		cfg.Tuning.MaxPPS == 12.0 &&
-		cfg.Tuning.StreamWindowBytes == 262144 {
+		cfg.Tuning.StreamWindowBytes == 262144
+	isV120Default := cfg.Tuning.BatchIntervalMs == 10 &&
+		cfg.Tuning.MaxChunkBytes == 16384 &&
+		cfg.Tuning.MaxPPS == 20.0 &&
+		(cfg.Tuning.MaxInflight == 6 || cfg.Tuning.MaxInflight == 0)
+	if isV114Default || isV120Default {
 		def := tgsession.DefaultTuning()
 		cfg.Tuning.BatchIntervalMs = def.BatchIntervalMs
 		cfg.Tuning.MaxChunkBytes = def.MaxChunkBytes

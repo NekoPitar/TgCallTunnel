@@ -534,3 +534,153 @@ func TestBatcherInteractivePriorityOverBulk(t *testing.T) {
 		t.Fatalf("expected interactive stream #1 first + coalesced bulk chunks, got len=%d first=%+v", len(batch), batch[0])
 	}
 }
+
+func TestBatcherStrict4096CapAndLearnedChunkPersistence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	cBox, _ := crypto.NewBox("strict-4096-cap-psk", 12)
+	sBox, _ := crypto.NewBox("strict-4096-cap-psk", 12)
+	errTooLong := io.ErrShortBuffer
+
+	var clientEngine, serverEngine *Engine
+	var clientRel, serverRel *ReliableLink
+	var cb, sb *Batcher
+
+	clientCarrier := &pipeCarrier{activePair: "p1", maxPayload: 3072, batchers: make(map[string]*Batcher), dropPairSet: make(map[string]bool)}
+	serverCarrier := &pipeCarrier{activePair: "p1", maxPayload: 3072, batchers: make(map[string]*Batcher), dropPairSet: make(map[string]bool)}
+
+	clientRel = NewReliableLink(func(pkt []byte, isRetransmit bool) error {
+		if cb != nil {
+			cb.EnqueueRawPriority(pkt, isRetransmit)
+		}
+		return nil
+	})
+	serverRel = NewReliableLink(func(pkt []byte, isRetransmit bool) error {
+		if sb != nil {
+			sb.EnqueueRawPriority(pkt, isRetransmit)
+		}
+		return nil
+	})
+	go clientRel.Run(ctx)
+	go serverRel.Run(ctx)
+
+	classify := func(e error) (SendErrorAction, time.Duration) {
+		if e == errTooLong {
+			return SendErrChunkTooLarge, 0
+		}
+		return SendErrFatal, 0
+	}
+
+	// Simulate Telegram strictly rejecting ANY signaling packet > 4096 bytes while starting at 16384B!
+	cb = NewBatcher(BatcherConfig{
+		BatchInterval:     4 * time.Millisecond,
+		MaxChunkBytes:     16384,
+		MaxPPS:            120,
+		MaxInflight:       4,
+		Box:               cBox,
+		Reliable:          clientRel,
+		ClassifySendError: classify,
+		SendSignaling: func(ctx context.Context, pkt []byte) error {
+			if len(pkt) > 4096 {
+				return errTooLong
+			}
+			plain, err := sBox.OpenPacket(pkt)
+			if err != nil {
+				return err
+			}
+			return serverEngine.HandlePacket("p1", plain, serverRel)
+		},
+	})
+	sb = NewBatcher(BatcherConfig{
+		BatchInterval:     4 * time.Millisecond,
+		MaxChunkBytes:     16384,
+		MaxPPS:            120,
+		MaxInflight:       4,
+		Box:               sBox,
+		Reliable:          serverRel,
+		ClassifySendError: classify,
+		SendSignaling: func(ctx context.Context, pkt []byte) error {
+			if len(pkt) > 4096 {
+				return errTooLong
+			}
+			plain, err := cBox.OpenPacket(pkt)
+			if err != nil {
+				return err
+			}
+			return clientEngine.HandlePacket("p1", plain, clientRel)
+		},
+	})
+	clientCarrier.batchers["p1"] = cb
+	serverCarrier.batchers["p1"] = sb
+	go func() { _ = cb.Run(ctx) }()
+	go func() { _ = sb.Run(ctx) }()
+
+	clientEngine = NewEngine(ctx, Config{IsServer: false, Carrier: clientCarrier, StreamWindowBytes: 512 * 1024, MaxDataPayload: 4096})
+	defer clientEngine.Close()
+	serverEngine = NewEngine(ctx, Config{IsServer: true, Carrier: serverCarrier, StreamWindowBytes: 512 * 1024, MaxDataPayload: 4096})
+	defer serverEngine.Close()
+
+	st, err := clientEngine.DialStream(ctx, ln.Addr().String())
+	if err != nil {
+		t.Fatalf("DialStream under 4096B cap: %v", err)
+	}
+
+	payload := make([]byte, 96*1024)
+	_, _ = rand.Read(payload)
+	wErrCh := make(chan error, 1)
+	go func() {
+		if _, err := st.Write(payload[:48*1024]); err != nil {
+			wErrCh <- err
+			return
+		}
+		// Wait until server batcher has hit the 4096B cap and shrunk, then simulate duplicate FrameHello calling ApplyTuning(24576B)!
+		deadline := time.Now().Add(4 * time.Second)
+		for sb.CurrentMaxChunk() > 4096 && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		sb.ApplyTuning(6*time.Millisecond, 24576, 30, 6, false, 96*1024)
+		if sb.CurrentMaxChunk() > 4096 {
+			wErrCh <- io.ErrUnexpectedEOF
+			return
+		}
+		if _, err := st.Write(payload[48*1024:]); err != nil {
+			wErrCh <- err
+			return
+		}
+		wErrCh <- st.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("ReadAll under 4096B cap: %v", err)
+	}
+	if werr := <-wErrCh; werr != nil {
+		t.Fatalf("Write / ApplyTuning guard error: %v", werr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch under 4096B cap (got %d, want %d)", len(got), len(payload))
+	}
+	if cb.CurrentMaxChunk() > 4096 || sb.CurrentMaxChunk() > 4096 {
+		t.Fatalf("expected both batchers <= 4096B (client=%d server=%d)", cb.CurrentMaxChunk(), sb.CurrentMaxChunk())
+	}
+}
+

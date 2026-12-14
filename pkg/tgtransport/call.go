@@ -318,7 +318,7 @@ func (c *CallSession) SendSignaling(ctx context.Context, data []byte) error {
 	if c.discarded.Load() {
 		return errors.New("tgtransport: call already discarded")
 	}
-	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	ok, err := c.api.PhoneSendSignalingData(sctx, &tg.PhoneSendSignalingDataRequest{
@@ -570,6 +570,7 @@ type NodeOptions struct {
 	Resolver         dcs.Resolver
 	AllowedClientIDs map[int64]bool
 	OnIncomingCall   func(call *CallSession, setHandler func(onData func([]byte)))
+	OnTransportDrop  func(err error)
 	Logger           *log.Logger
 }
 
@@ -679,8 +680,20 @@ func NewAccountNode(opts NodeOptions) (*AccountNode, error) {
 		FilePoolSize:      4,
 		FileConnRequests:  6,
 		UploadPoolSize:    4,
+		OnConnDead: func(ev telegram.ConnDeadEvent) {
+			go func() {
+				n.logf("[MTPROTO] 🔌 Обрыв сокета DC%d (%v): %v", ev.DC, ev.Kind, ev.Err)
+				if opts.OnTransportDrop != nil {
+					opts.OnTransportDrop(ev.Err)
+				}
+			}()
+		},
 		OnConnectionState: func(state telegram.ConnectionState) {
-			if state == telegram.ConnectionStateReady && n.isReady.Load() {
+			if !n.isReady.Load() {
+				return
+			}
+			go n.logf("[MTPROTO] 🔄 Состояние MTProto: %s", state.String())
+			if state == telegram.ConnectionStateReady {
 				// Immediately re-prime UpdatesGetState after any underlying MTProxy/TCP reconnect
 				// so Telegram DC resumes pushing updatePhoneCallSignalingData with zero stall!
 				select {

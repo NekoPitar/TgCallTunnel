@@ -567,42 +567,42 @@ fun AccountsConfigScreen() {
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = config.maxPps == 20.0 && config.maxChunkBytes == 16384 && config.batchIntervalMs == 10,
+                            selected = config.maxPps == 16.0 && config.maxChunkBytes == 12288 && config.batchIntervalMs == 12,
                             onClick = {
                                 AppRepository.updateConfig(context) {
                                     it.copy(
-                                        batchIntervalMs = 10,
-                                        maxChunkBytes = 16384,
-                                        maxPps = 20.0,
-                                        maxInflight = if (it.callMode == "video") 8 else 6
+                                        batchIntervalMs = 12,
+                                        maxChunkBytes = 12288,
+                                        maxPps = 16.0,
+                                        maxInflight = if (it.callMode == "video") 5 else 4
                                     )
                                 }
                             },
                             label = { Text("Баланс") }
                         )
                         FilterChip(
-                            selected = config.maxPps >= 28.0 && config.maxChunkBytes >= 24576,
+                            selected = config.maxPps >= 20.0 && config.maxChunkBytes >= 16384,
                             onClick = {
                                 AppRepository.updateConfig(context) {
                                     it.copy(
-                                        batchIntervalMs = 6,
-                                        maxChunkBytes = 24576,
-                                        maxPps = 30.0,
-                                        maxInflight = 10
+                                        batchIntervalMs = 8,
+                                        maxChunkBytes = 16384,
+                                        maxPps = 22.0,
+                                        maxInflight = 6
                                     )
                                 }
                             },
                             label = { Text("Максимум") }
                         )
                         FilterChip(
-                            selected = config.maxPps <= 12.0 && config.maxChunkBytes <= 8192,
+                            selected = config.maxPps <= 10.0 && config.maxChunkBytes <= 8192,
                             onClick = {
                                 AppRepository.updateConfig(context) {
                                     it.copy(
                                         batchIntervalMs = 20,
                                         maxChunkBytes = 8192,
-                                        maxPps = 12.0,
-                                        maxInflight = 4
+                                        maxPps = 10.0,
+                                        maxInflight = 2
                                     )
                                 }
                             },
@@ -662,7 +662,7 @@ fun AccountsConfigScreen() {
                             value = maxChunkText,
                             onValueChange = { v ->
                                 maxChunkText = v
-                                v.toIntOrNull()?.takeIf { it in 512..61440 }?.let { sz ->
+                                v.toIntOrNull()?.takeIf { it in 512..32768 }?.let { sz ->
                                     AppRepository.updateConfig(context) { it.copy(maxChunkBytes = sz) }
                                 }
                             },
@@ -678,11 +678,11 @@ fun AccountsConfigScreen() {
                         value = maxInflightText,
                         onValueChange = { v ->
                             maxInflightText = v
-                            v.toIntOrNull()?.takeIf { it in 1..16 }?.let { inf ->
+                            v.toIntOrNull()?.takeIf { it in 1..8 }?.let { inf ->
                                 AppRepository.updateConfig(context) { it.copy(maxInflight = inf) }
                             }
                         },
-                        label = { Text("Параллельных RPC (In-flight, 1–16)") },
+                        label = { Text("Параллельных RPC (In-flight, 1–8)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -1172,10 +1172,11 @@ fun LogsScreen() {
                 ) {
                     items(logs) { line ->
                         val lineColor = when {
-                            line.contains("ОШИБКА") || line.contains("❌") || line.contains("DEAD") -> StatusColors.Dead
-                            line.contains("FLOOD_WAIT") || line.contains("⚠️") -> StatusColors.FloodWait
+                            line.contains("ОШИБКА") || line.contains("❌") || line.contains("DEAD") || line.contains("🔌") -> StatusColors.Dead
+                            line.contains("FLOOD_WAIT") || line.contains("⚠️") || line.contains("STALL") || line.contains("EXPIRED") -> StatusColors.FloodWait
                             line.contains("✅") || line.contains("ACTIVE") -> StatusColors.Connected
-                            line.contains("[PROXY]") || line.contains("[TUN]") || line.contains("[VPN]") || line.contains("[ДЕПЛОЙ]") -> Color(0xFF4FC3F7)
+                            line.contains("[DIAG]") -> Color(0xFFB39DDB)
+                            line.contains("[PROXY]") || line.contains("[TUN]") || line.contains("[VPN]") || line.contains("[ДЕПЛОЙ]") || line.contains("[MTPROTO]") || line.contains("[СЕССИЯ]") -> Color(0xFF4FC3F7)
                             else -> StatusColors.TerminalText
                         }
                         Text(

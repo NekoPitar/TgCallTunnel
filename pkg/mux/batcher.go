@@ -2,6 +2,7 @@ package mux
 
 import (
 	"context"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,7 +20,7 @@ type SendErrorAction int
 const (
 	// SendErrFatal terminates Batcher.Run immediately so PoolManager can redial, cooldown, or mark DEAD.
 	SendErrFatal SendErrorAction = iota
-	// SendErrTransient tolerates isolated hiccups (ARQ recovers them) and aborts only after consecutive failures.
+	// SendErrTransient tolerates isolated hiccups / brief MTProxy reconnects and aborts only after sustained failure.
 	SendErrTransient
 	// SendErrThrottle backs off AIMD TokenBucket PPS and pauses for Wait without tearing down the call.
 	SendErrThrottle
@@ -32,10 +33,29 @@ const (
 	// Small interactive streams (Telegram MTProto pings/acks, chat texts, TLS handshakes, SSH)
 	// send small frames (<= 1024B) at low volume (<= 6KB/s) and stay in sparseOrder ahead of bulk transfers.
 	// Bulk photo uploads & file downloads (1340B-1460B TCP MSS segments) immediately go to bulkOrder so they
-	// coalesce into full 16-24KB signaling batches and NEVER starve interactive Telegram connections!
+	// coalesce into full signaling batches and NEVER starve interactive Telegram connections!
 	sparseMaxFramePayload = 1024
 	sparseWindowBytes     = 6144
+
+	// Cap individual FrameData payloads at 3072B so even if Telegram's hard signaling limit is 4096B
+	// (shrinking curMaxChunk down to 3584B), every single frame fits cleanly (< 3135B wire) without stalling!
+	maxSingleDataFramePayload = 3072
+	minRuntimeChunkBytes      = 3584
 )
+
+// BatcherDiag summarizes live Batcher queue, rate, chunk, and error telemetry for [DIAG] logs.
+type BatcherDiag struct {
+	QueuedBytes  int
+	BulkBytes    int
+	CurMaxChunk  int
+	CurPPS       float64
+	InflightCur  int
+	InflightMax  int
+	SentPkts     int64
+	SendErrs     int64
+	ChunkShrinks int64
+	LastErr      string
+}
 
 // BatcherConfig configures per-pair fair frame scheduling, pipelined RPCs, AIMD rate limiting, ARQ, and optional hybrid downlink.
 type BatcherConfig struct {
@@ -47,10 +67,13 @@ type BatcherConfig struct {
 	Reliable             *ReliableLink
 	SendSignaling        func(ctx context.Context, encryptedPacket []byte) error
 	ClassifySendError    func(err error) (SendErrorAction, time.Duration)
+	OnChunkShrunk        func(newMaxChunk int)
 	HybridEnabled        bool
 	HybridThresholdBytes int
 	HybridMaxBlockBytes  int
 	HybridUpload         HybridUploadFunc
+	Logger               *log.Logger
+	LogTag               string
 }
 
 type rawPrioItem struct {
@@ -80,13 +103,22 @@ type Batcher struct {
 	cfg     BatcherConfig
 	limiter *TokenBucket
 
-	batchIntervalNs atomic.Int64
-	curMaxChunk     atomic.Int32
-	curMaxInflight  atomic.Int32
-	hybridEnabled   atomic.Bool
-	hybridThresh    atomic.Int32
-	lastShrinkNs    atomic.Int64
-	reliable        atomic.Pointer[ReliableLink]
+	batchIntervalNs  atomic.Int64
+	curMaxChunk      atomic.Int32
+	learnedMaxChunk  atomic.Int32
+	curMaxInflight   atomic.Int32
+	hybridEnabled    atomic.Bool
+	hybridThresh     atomic.Int32
+	lastShrinkNs     atomic.Int64
+	lastErrLogNs     atomic.Int64
+	lastDropBackoff  atomic.Int64
+	reliable         atomic.Pointer[ReliableLink]
+
+	SentPkts     atomic.Int64
+	SendErrs     atomic.Int64
+	ChunkShrinks atomic.Int64
+	lastErrMu    sync.Mutex
+	lastErrStr   string
 
 	inflightMu   sync.Mutex
 	inflightCond *sync.Cond
@@ -106,25 +138,28 @@ type Batcher struct {
 // NewBatcher creates a high-throughput fair-queued per-call-pair Batcher.
 func NewBatcher(cfg BatcherConfig) *Batcher {
 	if cfg.BatchInterval <= 0 {
-		cfg.BatchInterval = 10 * time.Millisecond
+		cfg.BatchInterval = 12 * time.Millisecond
 	}
 	if cfg.MaxChunkBytes < 512 {
-		cfg.MaxChunkBytes = 16384
+		cfg.MaxChunkBytes = 12288
 	}
 	if cfg.MaxPPS <= 0 {
-		cfg.MaxPPS = 20.0
+		cfg.MaxPPS = 16.0
 	}
 	if cfg.MaxInflight <= 0 {
-		cfg.MaxInflight = 6
+		cfg.MaxInflight = 4
 	}
-	if cfg.MaxInflight > 16 {
-		cfg.MaxInflight = 16
+	if cfg.MaxInflight > 8 {
+		cfg.MaxInflight = 8
 	}
 	if cfg.HybridThresholdBytes <= 0 {
 		cfg.HybridThresholdBytes = 96 * 1024
 	}
 	if cfg.HybridMaxBlockBytes <= 0 {
 		cfg.HybridMaxBlockBytes = 512 * 1024
+	}
+	if cfg.LogTag == "" {
+		cfg.LogTag = "[SEND]"
 	}
 	b := &Batcher{
 		cfg:      cfg,
@@ -144,8 +179,26 @@ func NewBatcher(cfg BatcherConfig) *Batcher {
 	return b
 }
 
+func (b *Batcher) logf(format string, args ...interface{}) {
+	if b.cfg.Logger != nil {
+		b.cfg.Logger.Printf(format, args...)
+	} else {
+		log.Printf(format, args...)
+	}
+}
+
+func (b *Batcher) setLastErr(err error) {
+	if err == nil {
+		return
+	}
+	b.lastErrMu.Lock()
+	b.lastErrStr = err.Error()
+	b.lastErrMu.Unlock()
+}
+
 // ApplyTuning dynamically updates runtime batching, chunk size, PPS ceiling, pipelining, and hybrid downlink settings
 // (invoked on the server upon receiving a v2 FrameHello from the client).
+// Never raises curMaxChunk above a lower cap already learned from Telegram DATA_TOO_LONG rejections.
 func (b *Batcher) ApplyTuning(
 	batchInterval time.Duration,
 	maxChunkBytes int,
@@ -157,13 +210,19 @@ func (b *Batcher) ApplyTuning(
 	if batchInterval >= 2*time.Millisecond && batchInterval <= 200*time.Millisecond {
 		b.batchIntervalNs.Store(int64(batchInterval))
 	}
-	if maxChunkBytes >= 512 && maxChunkBytes <= 61440 {
+	if maxChunkBytes >= 512 && maxChunkBytes <= 32768 {
+		if learned := int(b.learnedMaxChunk.Load()); learned > 0 && maxChunkBytes > learned {
+			maxChunkBytes = learned
+		}
 		b.curMaxChunk.Store(int32(maxChunkBytes))
 	}
 	if maxPPS >= 1.0 && maxPPS <= 100.0 {
 		b.limiter.SetRate(maxPPS)
 	}
-	if maxInflight >= 1 && maxInflight <= 16 {
+	if maxInflight >= 1 {
+		if maxInflight > 8 {
+			maxInflight = 8
+		}
 		b.curMaxInflight.Store(int32(maxInflight))
 		b.inflightMu.Lock()
 		b.inflightCond.Broadcast()
@@ -174,6 +233,58 @@ func (b *Batcher) ApplyTuning(
 		b.hybridThresh.Store(int32(hybridThresholdBytes))
 	}
 	b.wake()
+}
+
+// NotifyTransportDrop eases send pressure (1.5s pause + lower PPS & inflight by 1) when the underlying
+// MTProto connection drops (e.g. -429 transport flood or MTProxy reset) so gotd reconnects cleanly.
+func (b *Batcher) NotifyTransportDrop(err error) {
+	nowNs := time.Now().UnixNano()
+	prev := b.lastDropBackoff.Load()
+	if nowNs-prev < int64(2*time.Second) {
+		return
+	}
+	if !b.lastDropBackoff.CompareAndSwap(prev, nowNs) {
+		return
+	}
+	b.setLastErr(err)
+	nextPPS := b.limiter.Backoff(1500 * time.Millisecond)
+	curInf := int(b.curMaxInflight.Load())
+	nextInf := curInf
+	if curInf > 2 {
+		nextInf = curInf - 1
+		b.curMaxInflight.Store(int32(nextInf))
+	}
+	b.logf("%s 🧯 Адаптивное снижение после обрыва MTProto: пауза 1.5с, PPS->%.1f, inflight %d->%d (%v)",
+		b.cfg.LogTag, nextPPS, curInf, nextInf, err)
+}
+
+// Diagnostics returns live queue, throughput, rate-limit, and error counters for [DIAG] telemetry.
+func (b *Batcher) Diagnostics() BatcherDiag {
+	b.mu.Lock()
+	qb := b.queuedBytes
+	bb := b.bulkBytes
+	b.mu.Unlock()
+
+	b.inflightMu.Lock()
+	ic := b.inflightCur
+	b.inflightMu.Unlock()
+
+	b.lastErrMu.Lock()
+	le := b.lastErrStr
+	b.lastErrMu.Unlock()
+
+	return BatcherDiag{
+		QueuedBytes:  qb,
+		BulkBytes:    bb,
+		CurMaxChunk:  int(b.curMaxChunk.Load()),
+		CurPPS:       b.limiter.Rate(),
+		InflightCur:  ic,
+		InflightMax:  int(b.curMaxInflight.Load()),
+		SentPkts:     b.SentPkts.Load(),
+		SendErrs:     b.SendErrs.Load(),
+		ChunkShrinks: b.ChunkShrinks.Load(),
+		LastErr:      le,
+	}
 }
 
 // SetReliable dynamically attaches (or clears) a cluster-level ReliableLink (used by ServerPool upon v2 handshake).
@@ -190,17 +301,16 @@ func (b *Batcher) CurrentMaxChunk() int {
 	return int(b.curMaxChunk.Load())
 }
 
-// MaxPlainFramePayload returns the recommended single FrameData payload cap.
-// Capping individual data frames at 4096B (0.3% framing overhead) lets Batcher pack 4-6 frames into a single
-// 16-24KB signaling RPC AND guarantees lossless repacking if Telegram ever requests a smaller chunk size.
+// MaxPlainFramePayload returns the recommended single FrameData payload cap (<= 3072B so every frame
+// fits even under Telegram's strictest 4096B signaling cap after AEAD + ARQ overhead).
 func (b *Batcher) MaxPlainFramePayload() int {
 	overhead := 64
 	if b.cfg.Box != nil {
 		overhead = b.cfg.Box.Overhead()
 	}
 	avail := int(b.curMaxChunk.Load()) - overhead - proto.ReliableHeaderSize - proto.FrameHeaderSize - 16
-	if avail > 4096 {
-		avail = 4096
+	if avail > maxSingleDataFramePayload {
+		avail = maxSingleDataFramePayload
 	}
 	if avail < 256 {
 		avail = 256
@@ -420,27 +530,37 @@ func (b *Batcher) releaseInflight() {
 	b.inflightMu.Unlock()
 }
 
-func (b *Batcher) shrinkChunkOnce(failedCipherLen int) {
-	nowNs := time.Now().UnixNano()
-	prevNs := b.lastShrinkNs.Load()
-	if nowNs-prevNs < int64(250*time.Millisecond) {
-		return
+func (b *Batcher) shrinkChunkOnce(failedCipherLen int, err error) {
+	for {
+		cur := int(b.curMaxChunk.Load())
+		if cur <= minRuntimeChunkBytes {
+			return
+		}
+		// Ignore stale in-flight packets that were already packed BEFORE a previous shrink!
+		if failedCipherLen > 0 && failedCipherLen > cur+64 {
+			return
+		}
+		next := cur / 2
+		if failedCipherLen > 0 && failedCipherLen-1024 < next {
+			next = failedCipherLen - 1024
+		}
+		if next < minRuntimeChunkBytes {
+			next = minRuntimeChunkBytes
+		}
+		if next >= cur {
+			return
+		}
+		if b.curMaxChunk.CompareAndSwap(int32(cur), int32(next)) {
+			b.learnedMaxChunk.Store(int32(next))
+			b.ChunkShrinks.Add(1)
+			b.logf("%s 📉 Сжатие чанка: %d -> %d Б (Telegram отклонил пакет %d Б: %v)",
+				b.cfg.LogTag, cur, next, failedCipherLen, err)
+			if b.cfg.OnChunkShrunk != nil {
+				b.cfg.OnChunkShrunk(next)
+			}
+			return
+		}
 	}
-	if !b.lastShrinkNs.CompareAndSwap(prevNs, nowNs) {
-		return
-	}
-	cur := int(b.curMaxChunk.Load())
-	if cur <= 4096 {
-		return
-	}
-	next := cur / 2
-	if failedCipherLen > 0 && failedCipherLen-1024 < next {
-		next = failedCipherLen - 1024
-	}
-	if next < 4096 {
-		next = 4096
-	}
-	b.curMaxChunk.Store(int32(next))
 }
 
 // Run executes the FQ-CoDel batching, encryption, and pipelined concurrent SendSignaling loop.
@@ -461,6 +581,7 @@ func (b *Batcher) Run(ctx context.Context) error {
 		cancelRun()
 	}
 	var consecutiveErrs atomic.Int32
+	var firstTransientNs atomic.Int64
 
 	defer func() {
 		cancelRun()
@@ -485,6 +606,22 @@ func (b *Batcher) Run(ctx context.Context) error {
 		default:
 			return nil, false
 		}
+	}
+
+	logSendErrRateLimited := func(pktLen int, actionLabel string, err error) {
+		nowNs := time.Now().UnixNano()
+		prev := b.lastErrLogNs.Load()
+		if nowNs-prev < int64(2*time.Second) {
+			return
+		}
+		if !b.lastErrLogNs.CompareAndSwap(prev, nowNs) {
+			return
+		}
+		b.inflightMu.Lock()
+		ic := b.inflightCur
+		b.inflightMu.Unlock()
+		b.logf("%s ⚠️ Ошибка отправки (%d Б, chunk=%dБ, pps=%.1f, inf=%d/%d) -> %s: %v",
+			b.cfg.LogTag, pktLen, b.curMaxChunk.Load(), b.limiter.Rate(), ic, b.curMaxInflight.Load(), actionLabel, err)
 	}
 
 	launchSend := func(plainEnvelope []byte, pktSeq uint32, origFrames []proto.Frame, rawItem *rawPrioItem) {
@@ -514,7 +651,9 @@ func (b *Batcher) Run(ctx context.Context) error {
 
 			err := b.cfg.SendSignaling(runCtx, pkt)
 			if err == nil {
+				b.SentPkts.Add(1)
 				consecutiveErrs.Store(0)
+				firstTransientNs.Store(0)
 				b.limiter.RecordSuccess()
 				return
 			}
@@ -525,6 +664,9 @@ func (b *Batcher) Run(ctx context.Context) error {
 				return
 			}
 
+			b.SendErrs.Add(1)
+			b.setLastErr(err)
+
 			action := SendErrFatal
 			var waitDur time.Duration
 			if b.cfg.ClassifySendError != nil {
@@ -534,14 +676,19 @@ func (b *Batcher) Run(ctx context.Context) error {
 			switch action {
 			case SendErrThrottle:
 				consecutiveErrs.Store(0)
-				b.limiter.Backoff(waitDur)
+				firstTransientNs.Store(0)
+				nextPPS := b.limiter.Backoff(waitDur)
+				logSendErrRateLimited(len(pkt), "AIMD пауза", err)
+				b.logf("%s ⏳ AIMD backoff: пауза %v, PPS -> %.1f", b.cfg.LogTag, waitDur, nextPPS)
 				if len(frames) > 0 && b.getReliable() == nil {
 					b.requeueFront(frames)
 				} else if ri != nil && ri.isRetransmit {
 					b.EnqueueRawPriority(ri.pkt, true)
 				}
 			case SendErrChunkTooLarge:
-				b.shrinkChunkOnce(len(pkt))
+				consecutiveErrs.Store(0)
+				firstTransientNs.Store(0)
+				b.shrinkChunkOnce(len(pkt), err)
 				curRel := b.getReliable()
 				if curRel != nil && seq != 0 {
 					// Replace oversized ARQ packet with a tiny 18B no-op so rcvNext advances cleanly,
@@ -563,10 +710,21 @@ func (b *Batcher) Run(ctx context.Context) error {
 				if len(frames) > 0 && b.getReliable() == nil {
 					b.requeueFront(frames)
 				}
-				if consecutiveErrs.Add(1) >= 3 {
+				nowNs := time.Now().UnixNano()
+				firstTransientNs.CompareAndSwap(0, nowNs)
+				errCount := consecutiveErrs.Add(1)
+				elapsed := time.Duration(nowNs - firstTransientNs.Load())
+				logSendErrRateLimited(len(pkt), "повтор/ожидание", err)
+				// Ease pressure on a reconnecting MTProto socket instead of slamming parallel RPCs!
+				b.NotifyTransportDrop(err)
+				// Only abort the call if transient failures persist continuously for >=16s without ANY clean send!
+				if errCount >= 3 && elapsed >= 16*time.Second {
+					b.logf("%s ❌ Устойчивый сбой отправки (%.1fс, %d ошибок подряд) — перезвон: %v",
+						b.cfg.LogTag, elapsed.Seconds(), errCount, err)
 					reportFatal(err)
 				}
 			default: // SendErrFatal
+				logSendErrRateLimited(len(pkt), "фатально/перезвон", err)
 				if len(frames) > 0 && b.getReliable() == nil {
 					b.requeueFront(frames)
 				}

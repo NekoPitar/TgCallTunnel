@@ -67,12 +67,14 @@ type AccountPair struct {
 	state         PairState
 	cooldownUntil time.Time
 	lastErr       string
-	activeSince   time.Time
-	lastRxNs      atomic.Int64
-	batcher       *mux.Batcher
-	call          CallHandle
-	workerRunning bool
-	stopWorker    context.CancelFunc
+	activeSince     time.Time
+	lastRxNs        atomic.Int64
+	rxPkts          atomic.Int64
+	learnedMaxChunk atomic.Int32
+	batcher         *mux.Batcher
+	call            CallHandle
+	workerRunning   bool
+	stopWorker      context.CancelFunc
 }
 
 func (p *AccountPair) State() PairState {
@@ -249,10 +251,13 @@ func NewPoolManager(parentCtx context.Context, opts ClientPoolOptions) (*PoolMan
 	}
 
 	pm.reliable = mux.NewReliableLink(pm.sendRawPacket)
+	pm.reliable.SetOnExpire(func(seq uint32, retries int) {
+		pm.logf("[ARQ] ⚠️ Клиентский пакет seq=%d потерян после %d попыток!", seq, retries)
+	})
 
 	maxPlain := opts.Tuning.MaxChunkBytes - box.Overhead() - proto.ReliableHeaderSize - proto.FrameHeaderSize - 16
-	if maxPlain > 4096 {
-		maxPlain = 4096
+	if maxPlain > 3072 {
+		maxPlain = 3072
 	}
 	if maxPlain < 512 {
 		maxPlain = 512
@@ -300,11 +305,12 @@ func (pm *PoolManager) WaitFirstActive(ctx context.Context) error {
 	}
 }
 
-// Start launches the pool supervisor, keepalive RTT probe, and cluster ARQ retransmission loops.
+// Start launches the pool supervisor, keepalive RTT probe, diagnostic logger, and cluster ARQ retransmission loops.
 func (pm *PoolManager) Start() {
-	pm.wg.Add(3)
+	pm.wg.Add(4)
 	go pm.supervisorLoop()
 	go pm.pingKeepaliveLoop()
+	go pm.diagLoop()
 	go func() {
 		defer pm.wg.Done()
 		pm.reliable.Run(pm.ctx)
@@ -335,10 +341,8 @@ func (pm *PoolManager) classifyClientSendError(err error) (mux.SendErrorAction, 
 		if pm.hasIdleReserve() || wait > 5*time.Second {
 			return mux.SendErrFatal, wait
 		}
-		pm.logf("[POOL] ⏳ Короткий FLOOD_WAIT (%v) — адаптивное снижение скорости (AIMD) без разрыва звонка", wait)
 		return mux.SendErrThrottle, wait
 	case tgtransport.ErrChunkTooLarge:
-		pm.logf("[POOL] ⚠️ Пакет отклонён Telegram (слишком большой chunk) — уменьшаем MaxChunkBytes на лету")
 		return mux.SendErrChunkTooLarge, 0
 	case tgtransport.ErrAccountDead, tgtransport.ErrCallDropped, tgtransport.ErrPeerFlood:
 		return mux.SendErrFatal, wait
@@ -589,11 +593,12 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 
 		dctx, dcancel := context.WithTimeout(ctx, 35*time.Second)
 		call, err := pm.opts.CustomDialer.DialPair(dctx, p, func(wire []byte) {
-			p.lastRxNs.Store(time.Now().UnixNano())
 			plain, err := pm.box.OpenPacket(wire)
 			if err != nil {
 				return
 			}
+			p.lastRxNs.Store(time.Now().UnixNano())
+			p.rxPkts.Add(1)
 			_ = pm.engine.HandlePacket(p.ID, plain, pm.reliable)
 		})
 		dcancel()
@@ -645,17 +650,26 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 		}
 
 		backoff = time.Second
+		effChunk := pm.opts.Tuning.MaxChunkBytes
+		if learned := int(p.learnedMaxChunk.Load()); learned > 0 && learned < effChunk {
+			effChunk = learned
+		}
 		batcher := mux.NewBatcher(mux.BatcherConfig{
 			BatchInterval:     time.Duration(pm.opts.Tuning.BatchIntervalMs) * time.Millisecond,
-			MaxChunkBytes:     pm.opts.Tuning.MaxChunkBytes,
+			MaxChunkBytes:     effChunk,
 			MaxPPS:            pm.opts.Tuning.MaxPPS,
 			MaxInflight:       pm.opts.Tuning.MaxInflight,
 			Box:               pm.box,
 			Reliable:          pm.reliable,
 			ClassifySendError: pm.classifyClientSendError,
+			OnChunkShrunk: func(newMaxChunk int) {
+				p.learnedMaxChunk.Store(int32(newMaxChunk))
+			},
 			SendSignaling: func(sctx context.Context, pkt []byte) error {
 				return call.SendSignaling(sctx, pkt)
 			},
+			Logger: pm.opts.Logger,
+			LogTag: fmt.Sprintf("[SEND %s]", p.ID),
 		})
 
 		// Enqueue v2 FrameHello BEFORE exposing pair as ACTIVE so it is ALWAYS the very first packet on the new call
@@ -666,7 +680,7 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 			HybridFileDownlink:   pm.opts.Tuning.HybridFileDownlink,
 			VideoCall:            pm.opts.Tuning.IsVideoCall(),
 			BatchIntervalMs:      uint16(pm.opts.Tuning.BatchIntervalMs),
-			MaxChunkBytes:        uint32(pm.opts.Tuning.MaxChunkBytes),
+			MaxChunkBytes:        uint32(effChunk),
 			MaxPPS:               pm.opts.Tuning.MaxPPS,
 			MaxInflight:          uint16(pm.opts.Tuning.MaxInflight),
 			StreamWindowBytes:    uint32(pm.opts.Tuning.StreamWindowBytes),
@@ -694,7 +708,7 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 
 		pm.readyOnce.Do(func() { close(pm.firstReady) })
 		pm.logf("[POOL] ✅ %s ACTIVE (DC%d, %s, inflight=%d, chunk=%dB, pps=%.0f)",
-			p.ID, p.Client.DCID, callLabel, pm.opts.Tuning.MaxInflight, pm.opts.Tuning.MaxChunkBytes, pm.opts.Tuning.MaxPPS)
+			p.ID, p.Client.DCID, callLabel, pm.opts.Tuning.MaxInflight, effChunk, pm.opts.Tuning.MaxPPS)
 
 		// Run batcher until call drops, silent-drop watchdog triggers, lifetime rotation triggers, or fatal SendSignaling error.
 		callCtx, cancelCall := context.WithCancel(ctx)
@@ -733,11 +747,15 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 				runErr = bErr
 				break callWaitLoop
 			case <-watchdog.C:
-				// Detect silent Telegram call drops within 18s (3+ missed 5s pings) so redial completes
-				// BEFORE Telegram app's ~30s disconnect timeout!
-				if time.Since(time.Unix(0, p.lastRxNs.Load())) > 18*time.Second {
-					pm.logf("[POOL] ⚠️ %s: нет ответа от сервера >18с — тихий обрыв звонка, автоперезвон...", p.ID)
-					runErr = errors.New("silent call timeout (no signaling RX for 18s)")
+				// Detect one-way RX stalls / silent Telegram signaling drops within 12s (3 missed 4s pings)
+				// so seamless redial completes well before Telegram app's ~30s disconnect timeout!
+				sinceRx := time.Since(time.Unix(0, p.lastRxNs.Load()))
+				if sinceRx > 12*time.Second {
+					bd := batcher.Diagnostics()
+					ad := pm.reliable.Diagnostics()
+					pm.logf("[WATCHDOG] ⚠️ %s: нет входящих от сервера %.1fс (RX_pkts=%d, TX_pkts=%d, errs=%d, ARQ_inf=%d, chunk=%dБ) — перезвон!",
+						p.ID, sinceRx.Seconds(), p.rxPkts.Load(), bd.SentPkts, bd.SendErrs, ad.Inflight, bd.CurMaxChunk)
+					runErr = fmt.Errorf("silent RX stall (no signaling RX for %.0fs)", sinceRx.Seconds())
 					break callWaitLoop
 				}
 			}
@@ -754,6 +772,15 @@ func (pm *PoolManager) runPairLifecycle(ctx context.Context, p *AccountPair) {
 
 		// Cleanly hang up via phone.discardCall
 		_ = call.Discard(context.Background())
+
+		// If the call died from an underlying MTProto transport/waitSession disconnect, drop the stale AccountNode
+		// so the next redial opens a brand new clean TCP/Fake-TLS socket through MTProxy!
+		if runErr != nil && isTransportDisconnectErr(runErr) {
+			if ld, ok := pm.opts.CustomDialer.(*liveTGNodeDialer); ok {
+				pm.logf("[POOL] 🔄 %s: сброс подвисшего MTProto-сокета перед перезвоном (%v)", p.ID, runErr)
+				ld.dropNode(p.ID, nil)
+			}
+		}
 
 		// Re-route any unsent frames from this pair's batcher onto another ACTIVE pair!
 		unsent := batcher.DrainRemaining()
@@ -843,7 +870,7 @@ func (pm *PoolManager) handlePairError(p *AccountPair, err error) bool {
 
 func (pm *PoolManager) pingKeepaliveLoop() {
 	defer pm.wg.Done()
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -853,6 +880,52 @@ func (pm *PoolManager) pingKeepaliveLoop() {
 		case <-ticker.C:
 			for _, p := range pm.activePairs() {
 				_ = pm.engine.Ping(p.ID)
+			}
+		}
+	}
+}
+
+func (pm *PoolManager) diagLoop() {
+	defer pm.wg.Done()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	var prevRxBytes, prevTxBytes int64
+	for {
+		select {
+		case <-pm.ctx.Done():
+			return
+		case <-ticker.C:
+			active := pm.activePairs()
+			if len(active) == 0 {
+				continue
+			}
+			curRx := pm.engine.BytesRx.Load()
+			curTx := pm.engine.BytesTx.Load()
+			dRx := curRx - prevRxBytes
+			dTx := curTx - prevTxBytes
+			prevRxBytes = curRx
+			prevTxBytes = curTx
+
+			ad := pm.reliable.Diagnostics()
+			streams, winZero, ooo := pm.engine.DiagSummary()
+			bpTag := ""
+			if ad.Backpressured {
+				bpTag = "!"
+			}
+			for _, p := range active {
+				p.mu.RLock()
+				b := p.batcher
+				p.mu.RUnlock()
+				if b == nil {
+					continue
+				}
+				bd := b.Diagnostics()
+				lastRxSec := time.Since(time.Unix(0, p.lastRxNs.Load())).Seconds()
+				pm.logf("[DIAG] %s | ↓%dКБ ↑%dКБ (10с) | RX_pkts=%d (last=%.1fс) | TX_pkts=%d (err=%d) | RTT=%dмс | ARQ(inf=%d%s retx=%d dup=%d exp=%d rcv=%d sack=%x) | Batch(q=%dБ chunk=%dБ pps=%.1f inf=%d/%d) | Str=%d(win0=%d ooo=%d)",
+					p.ID, dRx/1024, dTx/1024, p.rxPkts.Load(), lastRxSec, bd.SentPkts, bd.SendErrs,
+					pm.engine.LastRTTMillis.Load(), ad.Inflight, bpTag, ad.Retransmits, ad.Duplicates, ad.Expired, ad.RcvNext, ad.SackMask,
+					bd.QueuedBytes, bd.CurMaxChunk, bd.CurPPS, bd.InflightCur, bd.InflightMax, streams, winZero, ooo)
 			}
 		}
 	}
@@ -1051,6 +1124,8 @@ func isTransportDisconnectErr(err error) bool {
 		"unreachable",
 		"no such host",
 		"engine",
+		"waitsession",
+		"silent rx stall",
 	} {
 		if strings.Contains(low, tok) {
 			return true
@@ -1103,7 +1178,15 @@ func (d *liveTGNodeDialer) getOrStartNode(ctx context.Context, pair *AccountPair
 		FallbackAPIID:   d.pm.opts.APIID,
 		FallbackAPIHash: d.pm.opts.APIHash,
 		Resolver:        resolver,
-		Logger:          d.pm.opts.Logger,
+		OnTransportDrop: func(dropErr error) {
+			pair.mu.RLock()
+			b := pair.batcher
+			pair.mu.RUnlock()
+			if b != nil {
+				b.NotifyTransportDrop(dropErr)
+			}
+		},
+		Logger: d.pm.opts.Logger,
 	})
 	if err != nil {
 		d.mu.Unlock()
@@ -1195,21 +1278,24 @@ type serverCluster struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	mu       sync.RWMutex
-	pairs    map[string]*serverCallSlot
-	slotCh   chan struct{}
-	rr       atomic.Uint64
-	lastSeen atomic.Int64
+	mu              sync.RWMutex
+	pairs           map[string]*serverCallSlot
+	slotCh          chan struct{}
+	rr              atomic.Uint64
+	lastSeen        atomic.Int64
+	learnedMaxChunk atomic.Int32
 }
 
 type serverCallSlot struct {
-	id         string
-	peerUserID int64
-	video      bool
-	lastRxNs   atomic.Int64
-	call       *tgtransport.CallSession
-	batcher    *mux.Batcher
-	cancel     context.CancelFunc
+	id           string
+	peerUserID   int64
+	video        bool
+	lastRxNs     atomic.Int64
+	rxPkts       atomic.Int64
+	helloApplied atomic.Bool
+	call         *tgtransport.CallSession
+	batcher      *mux.Batcher
+	cancel       context.CancelFunc
 }
 
 func (sc *serverCluster) notifySlotLocked() {
@@ -1553,12 +1639,10 @@ func (sp *ServerPool) classifyServerSendError(err error) (mux.SendErrorAction, t
 	switch kind {
 	case tgtransport.ErrFloodWait:
 		if wait <= 8*time.Second {
-			sp.logf("[SERVER] ⏳ Короткий FLOOD_WAIT (%v) — адаптивное снижение скорости (AIMD)", wait)
 			return mux.SendErrThrottle, wait
 		}
 		return mux.SendErrFatal, wait
 	case tgtransport.ErrChunkTooLarge:
-		sp.logf("[SERVER] ⚠️ Telegram отклонил большой signaling chunk — уменьшаем размер пакета")
 		return mux.SendErrChunkTooLarge, 0
 	case tgtransport.ErrCallDropped, tgtransport.ErrAccountDead, tgtransport.ErrPeerFlood:
 		return mux.SendErrFatal, wait
@@ -1572,9 +1656,11 @@ func (sp *ServerPool) handleIncomingCall(call *tgtransport.CallSession, setHandl
 	sctx, scancel := context.WithCancel(sp.ctx)
 
 	maxInflight := sp.opts.Tuning.MaxInflight
-	if call.Video && maxInflight < 8 {
-		maxInflight = 8
+	if call.Video && maxInflight < 5 {
+		maxInflight = 5
 	}
+
+	var boundCluster atomic.Pointer[serverCluster]
 
 	batcher := mux.NewBatcher(mux.BatcherConfig{
 		BatchInterval:        time.Duration(sp.opts.Tuning.BatchIntervalMs) * time.Millisecond,
@@ -1583,6 +1669,14 @@ func (sp *ServerPool) handleIncomingCall(call *tgtransport.CallSession, setHandl
 		MaxInflight:          maxInflight,
 		Box:                  sp.box,
 		ClassifySendError:    sp.classifyServerSendError,
+		OnChunkShrunk: func(newMaxChunk int) {
+			if cl := boundCluster.Load(); cl != nil {
+				cur := int(cl.learnedMaxChunk.Load())
+				if cur == 0 || newMaxChunk < cur {
+					cl.learnedMaxChunk.Store(int32(newMaxChunk))
+				}
+			}
+		},
 		HybridEnabled:        sp.opts.Tuning.HybridFileDownlink,
 		HybridThresholdBytes: sp.opts.Tuning.HybridThresholdBytes,
 		HybridUpload: func(uctx context.Context, cipherBlob []byte, nonce [12]byte) (proto.FileRefPayload, error) {
@@ -1591,6 +1685,8 @@ func (sp *ServerPool) handleIncomingCall(call *tgtransport.CallSession, setHandl
 		SendSignaling: func(wctx context.Context, pkt []byte) error {
 			return call.SendSignaling(wctx, pkt)
 		},
+		Logger: sp.opts.Logger,
+		LogTag: fmt.Sprintf("[SRV-SEND %s]", slotID),
 	})
 
 	slot := &serverCallSlot{
@@ -1603,18 +1699,17 @@ func (sp *ServerPool) handleIncomingCall(call *tgtransport.CallSession, setHandl
 	}
 	slot.lastRxNs.Store(time.Now().UnixNano())
 
-	var boundCluster atomic.Pointer[serverCluster]
 	// Fallback cluster ID = PeerUserID until FrameHello arrives
 	defaultClusterID := uint64(call.PeerUserID)
 
 	setHandler(func(wire []byte) {
-		nowNs := time.Now().UnixNano()
-		slot.lastRxNs.Store(nowNs)
-
 		plain, err := sp.box.OpenPacket(wire)
 		if err != nil {
 			return
 		}
+		nowNs := time.Now().UnixNano()
+		slot.lastRxNs.Store(nowNs)
+		slot.rxPkts.Add(1)
 
 		// Auto-detect ARQ v2 ReliablePacket vs legacy v1 batch for seamless backwards compatibility!
 		relPkt, isV2, err := proto.DecodeReliablePacket(plain)
@@ -1661,30 +1756,42 @@ func (sp *ServerPool) handleIncomingCall(call *tgtransport.CallSession, setHandl
 		}
 		cl.lastSeen.Store(nowNs)
 
-		if negotiatedHello != nil {
+		// CRITICAL: Apply FrameHello tuning and TriggerImmediateRetransmit AT MOST ONCE per call!
+		// Otherwise ARQ duplicate retransmits of FrameHello would overwrite shrunk curMaxChunk back to an oversized value!
+		applyOnce := false
+		if negotiatedHello != nil && slot.helloApplied.CompareAndSwap(false, true) {
+			applyOnce = true
+			effChunk := int(negotiatedHello.MaxChunkBytes)
+			if learned := int(cl.learnedMaxChunk.Load()); learned > 0 && effChunk > learned {
+				effChunk = learned
+			}
+			effInflight := int(negotiatedHello.MaxInflight)
+			if effInflight > 8 {
+				effInflight = 8
+			}
 			slot.batcher.ApplyTuning(
 				time.Duration(negotiatedHello.BatchIntervalMs)*time.Millisecond,
-				int(negotiatedHello.MaxChunkBytes),
+				effChunk,
 				negotiatedHello.MaxPPS,
-				int(negotiatedHello.MaxInflight),
+				effInflight,
 				negotiatedHello.HybridFileDownlink,
 				int(negotiatedHello.HybridThresholdBytes),
 			)
 			if negotiatedHello.StreamWindowBytes >= 64*1024 {
 				cl.engine.SetStreamWindow(int(negotiatedHello.StreamWindowBytes))
 			}
-			sp.logf("[SERVER] ⚡ Звонок %s принял параметры клиента: batch=%dмс chunk=%dБ pps=%.1f inflight=%d win=%dКБ hybrid=%v",
-				slotID, negotiatedHello.BatchIntervalMs, negotiatedHello.MaxChunkBytes, negotiatedHello.MaxPPS,
-				negotiatedHello.MaxInflight, negotiatedHello.StreamWindowBytes/1024, negotiatedHello.HybridFileDownlink)
+			sp.logf("[SERVER] ⚡ Звонок %s принял параметры клиента: batch=%dмс chunk=%dБ (запрошено %dБ) pps=%.1f inflight=%d win=%dКБ hybrid=%v",
+				slotID, negotiatedHello.BatchIntervalMs, effChunk, negotiatedHello.MaxChunkBytes, negotiatedHello.MaxPPS,
+				effInflight, negotiatedHello.StreamWindowBytes/1024, negotiatedHello.HybridFileDownlink)
 		}
 
 		if isV2 {
 			slot.batcher.SetReliable(cl.reliable)
-			if negotiatedHello != nil {
-				cl.reliable.TriggerImmediateRetransmit()
-			}
 			if !cl.reliable.AcceptIncoming(relPkt) {
 				return // pure ACK or duplicate retransmission
+			}
+			if applyOnce {
+				cl.reliable.TriggerImmediateRetransmit()
 			}
 		}
 
@@ -1705,17 +1812,43 @@ func (sp *ServerPool) handleIncomingCall(call *tgtransport.CallSession, setHandl
 			errCh <- batcher.Run(sctx)
 		}()
 
+		diagTicker := time.NewTicker(15 * time.Second)
+		defer diagTicker.Stop()
+
 		var endReason string
-		select {
-		case <-sp.ctx.Done():
-			endReason = "server shutdown"
-		case <-call.Done():
-			endReason = "discarded by peer/superseded"
-		case bErr := <-errCh:
-			if bErr != nil {
-				endReason = bErr.Error()
-			} else {
-				endReason = "batcher stopped"
+	srvWaitLoop:
+		for {
+			select {
+			case <-sp.ctx.Done():
+				endReason = "server shutdown"
+				break srvWaitLoop
+			case <-call.Done():
+				endReason = "discarded by peer/superseded"
+				break srvWaitLoop
+			case bErr := <-errCh:
+				if bErr != nil {
+					endReason = bErr.Error()
+				} else {
+					endReason = "batcher stopped"
+				}
+				break srvWaitLoop
+			case <-diagTicker.C:
+				cl := boundCluster.Load()
+				if cl == nil {
+					continue
+				}
+				bd := batcher.Diagnostics()
+				ad := cl.reliable.Diagnostics()
+				streams, winZero, ooo := cl.engine.DiagSummary()
+				lastRxSec := time.Since(time.Unix(0, slot.lastRxNs.Load())).Seconds()
+				bpTag := ""
+				if ad.Backpressured {
+					bpTag = "!"
+				}
+				sp.logf("[SRV-DIAG] %s | RX_pkts=%d (last=%.1fс) | TX_pkts=%d (err=%d) | ARQ(inf=%d%s retx=%d dup=%d exp=%d rcv=%d sack=%x) | Batch(q=%dБ bulk=%dБ chunk=%dБ pps=%.1f inf=%d/%d) | Str=%d(win0=%d ooo=%d)",
+					slotID, slot.rxPkts.Load(), lastRxSec, bd.SentPkts, bd.SendErrs,
+					ad.Inflight, bpTag, ad.Retransmits, ad.Duplicates, ad.Expired, ad.RcvNext, ad.SackMask,
+					bd.QueuedBytes, bd.BulkBytes, bd.CurMaxChunk, bd.CurPPS, bd.InflightCur, bd.InflightMax, streams, winZero, ooo)
 			}
 		}
 		scancel()
@@ -1760,8 +1893,8 @@ func (sp *ServerPool) attachSlotToCluster(clusterID uint64, slot *serverCallSlot
 	cl, ok := sp.clusters[clusterID]
 	if !ok {
 		maxPlain := sp.opts.Tuning.MaxChunkBytes - sp.box.Overhead() - proto.ReliableHeaderSize - proto.FrameHeaderSize - 16
-		if maxPlain > 4096 {
-			maxPlain = 4096
+		if maxPlain > 3072 {
+			maxPlain = 3072
 		}
 		if maxPlain < 512 {
 			maxPlain = 512
@@ -1775,6 +1908,9 @@ func (sp *ServerPool) attachSlotToCluster(clusterID uint64, slot *serverCallSlot
 			slotCh: make(chan struct{}),
 		}
 		cl.reliable = mux.NewReliableLink(cl.sendRawPacket)
+		cl.reliable.SetOnExpire(func(seq uint32, retries int) {
+			sp.logf("[SRV-ARQ] ⚠️ Серверный пакет cluster=%x seq=%d потерян после %d попыток!", clusterID, seq, retries)
+		})
 		cl.engine = mux.NewEngine(cctx, mux.Config{
 			IsServer:          true,
 			Carrier:           cl,

@@ -21,9 +21,16 @@ object TunFdBridge {
 
     fun goSockPath(name: String): String = "@$name"
 
-    suspend fun sendOnce(name: String, pfd: ParcelFileDescriptor) = withContext(Dispatchers.IO) {
+    suspend fun sendOnce(
+        name: String,
+        pfd: ParcelFileDescriptor,
+        shouldContinue: () -> Boolean = { true }
+    ): Boolean = withContext(Dispatchers.IO) {
         var lastErr: Throwable? = null
         for (attempt in 1..MAX_ATTEMPTS) {
+            if (!shouldContinue()) {
+                return@withContext false
+            }
             var socket: LocalSocket? = null
             try {
                 socket = LocalSocket()
@@ -32,13 +39,19 @@ object TunFdBridge {
                 socket.outputStream.write(1)
                 socket.outputStream.flush()
                 AppRepository.appendLog("[TUN] Файловый дескриптор TUN передан в Go-ядро (попытка #$attempt)")
-                return@withContext
+                return@withContext true
             } catch (e: Exception) {
                 lastErr = e
             } finally {
                 runCatching { socket?.close() }
             }
+            if (!shouldContinue()) {
+                return@withContext false
+            }
             delay(RETRY_DELAY_MS)
+        }
+        if (!shouldContinue()) {
+            return@withContext false
         }
         throw IllegalStateException("TunFdBridge: не удалось передать TUN fd за $MAX_ATTEMPTS попыток", lastErr)
     }

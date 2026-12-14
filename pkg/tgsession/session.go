@@ -86,15 +86,16 @@ func (t PoolTuning) IsVideoCall() bool {
 	return strings.EqualFold(strings.TrimSpace(t.CallMode), "video")
 }
 
-// DefaultTuning returns high-throughput, AIMD-protected defaults suitable for Telegram VoIP signaling.
+// DefaultTuning returns stable high-throughput, AIMD-protected defaults suitable for Telegram VoIP signaling
+// without triggering MTProto transport -429 flood disconnects over Fake-TLS proxies.
 func DefaultTuning() PoolTuning {
 	return PoolTuning{
 		ActivePairs:          2,
 		CallMode:             "audio",
-		BatchIntervalMs:      10,
-		MaxChunkBytes:        16384,
-		MaxPPS:               20.0,
-		MaxInflight:          6,
+		BatchIntervalMs:      12,
+		MaxChunkBytes:        12288,
+		MaxPPS:               16.0,
+		MaxInflight:          4,
 		StreamWindowBytes:    1024 * 1024,
 		HybridFileDownlink:   false,
 		HybridThresholdBytes: 96 * 1024,
@@ -119,21 +120,21 @@ func (t *PoolTuning) Normalize() {
 	if t.MaxChunkBytes < 512 {
 		t.MaxChunkBytes = def.MaxChunkBytes
 	}
-	if t.MaxChunkBytes > 61440 {
-		t.MaxChunkBytes = 61440
+	if t.MaxChunkBytes > 32768 {
+		t.MaxChunkBytes = 32768
 	}
 	if t.MaxPPS <= 0 {
 		t.MaxPPS = def.MaxPPS
 	}
 	if t.MaxInflight <= 0 {
 		if t.CallMode == "video" {
-			t.MaxInflight = 8
+			t.MaxInflight = 5
 		} else {
 			t.MaxInflight = def.MaxInflight
 		}
 	}
-	if t.MaxInflight > 16 {
-		t.MaxInflight = 16
+	if t.MaxInflight > 8 {
+		t.MaxInflight = 8
 	}
 	if t.StreamWindowBytes < 64*1024 {
 		t.StreamWindowBytes = def.StreamWindowBytes

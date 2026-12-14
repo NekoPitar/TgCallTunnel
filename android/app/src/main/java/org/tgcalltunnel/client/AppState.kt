@@ -144,10 +144,10 @@ data class AppConfig(
     val clientSessions: List<ClientSessionItem> = emptyList(),
     val activePairs: Int = 2,
     val callMode: String = "audio", // "audio" or "video"
-    val batchIntervalMs: Int = 10,
-    val maxChunkBytes: Int = 16384,
-    val maxPps: Double = 20.0,
-    val maxInflight: Int = 6,
+    val batchIntervalMs: Int = 12,
+    val maxChunkBytes: Int = 12288,
+    val maxPps: Double = 16.0,
+    val maxInflight: Int = 4,
     val hybridFileDownlink: Boolean = false,
     val hybridThresholdKb: Int = 96,
     val connectionMode: String = "vpn", // "vpn" or "socks"
@@ -212,7 +212,11 @@ object AppRepository {
         }
         runCatching {
             val obj = JSONObject(file.readText())
-            _config.value = parseStoredConfig(context.applicationContext, obj)
+            val parsed = parseStoredConfig(context.applicationContext, obj)
+            _config.value = parsed
+            if (obj.optInt("config_schema", 1) < 3) {
+                saveToDisk(context.applicationContext, parsed)
+            }
         }.onFailure {
             appendLog("[КОНФИГ] Ошибка чтения сохранённого конфига: ${it.message}")
         }
@@ -301,7 +305,7 @@ object AppRepository {
 
     fun appendLog(line: String) {
         val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
-        val formatted = if (line.startsWith("[") || line.matches(Regex("^\\d{2}:\\d{2}:\\d{2}.*"))) {
+        val formatted = if (line.matches(Regex("^(\\d{4}/\\d{2}/\\d{2} |\\d{2}:\\d{2}:\\d{2}).*"))) {
             line
         } else {
             "$ts $line"
@@ -389,9 +393,9 @@ object AppRepository {
                 activePairs = tuning?.optInt("active_pairs", cur.activePairs)?.takeIf { it > 0 } ?: cur.activePairs,
                 callMode = tuning?.optString("call_mode", cur.callMode)?.takeIf { it == "audio" || it == "video" } ?: cur.callMode,
                 batchIntervalMs = tuning?.optInt("batch_interval_ms", cur.batchIntervalMs)?.takeIf { it >= 2 } ?: cur.batchIntervalMs,
-                maxChunkBytes = tuning?.optInt("max_chunk_bytes", cur.maxChunkBytes)?.takeIf { it >= 512 } ?: cur.maxChunkBytes,
+                maxChunkBytes = tuning?.optInt("max_chunk_bytes", cur.maxChunkBytes)?.takeIf { it >= 512 }?.coerceIn(512, 32768) ?: cur.maxChunkBytes,
                 maxPps = tuning?.optDouble("max_pps", cur.maxPps)?.takeIf { !it.isNaN() && it > 0.0 } ?: cur.maxPps,
-                maxInflight = tuning?.optInt("max_inflight", cur.maxInflight)?.takeIf { it in 1..16 } ?: cur.maxInflight,
+                maxInflight = tuning?.optInt("max_inflight", cur.maxInflight)?.takeIf { it >= 1 }?.coerceIn(1, 8) ?: cur.maxInflight,
                 hybridFileDownlink = tuning?.optBoolean("hybrid_file_downlink", cur.hybridFileDownlink) ?: cur.hybridFileDownlink,
                 hybridThresholdKb = tuning?.optInt("hybrid_threshold_bytes", cur.hybridThresholdKb * 1024)?.let { (it / 1024).coerceAtLeast(16) } ?: cur.hybridThresholdKb
             )
@@ -512,7 +516,7 @@ object AppRepository {
         runCatching {
             val secure = SecureStringStore(appContext)
             val obj = JSONObject().apply {
-                put("config_schema", 2)
+                put("config_schema", 3)
                 put("psk_enc", secure.encrypt(cfg.psk))
                 put("api_id", cfg.apiId)
                 put("api_hash_enc", secure.encrypt(cfg.apiHash))
@@ -579,18 +583,32 @@ object AppRepository {
         val apiHash = secure.decrypt(obj.optString("api_hash_enc", "")).ifBlank { obj.optString("api_hash", "") }
 
         val schema = obj.optInt("config_schema", 1)
-        var batchMs = obj.optInt("batch_interval_ms", 10).coerceIn(2, 200)
-        var maxChunk = obj.optInt("max_chunk_bytes", 16384).coerceIn(512, 61440)
-        var maxPps = obj.optDouble("max_pps", 20.0).takeIf { !it.isNaN() && it > 0.0 } ?: 20.0
+        var batchMs = obj.optInt("batch_interval_ms", 12).coerceIn(2, 200)
+        var maxChunk = obj.optInt("max_chunk_bytes", 12288).coerceIn(512, 32768)
+        var maxPps = obj.optDouble("max_pps", 16.0).takeIf { !it.isNaN() && it > 0.0 } ?: 16.0
         val callMode = obj.optString("call_mode", "audio").let { if (it == "video") "video" else "audio" }
-        val defaultInflight = if (callMode == "video") 8 else 6
-        val maxInflight = obj.optInt("max_inflight", defaultInflight).coerceIn(1, 16)
+        val defaultInflight = if (callMode == "video") 5 else 4
+        var maxInflight = obj.optInt("max_inflight", defaultInflight).coerceIn(1, 8)
 
-        // Seamless one-time upgrade for configs migrating from v1.1.4 slow defaults (25ms / 8KB / 12pps)
-        if (schema < 2 && batchMs == 25 && maxChunk == 8192 && maxPps == 12.0) {
-            batchMs = 10
-            maxChunk = 16384
-            maxPps = 20.0
+        // Seamless one-time migration from v1.1.4 slow defaults or v1.2.0 overly aggressive MTProxy defaults
+        if (schema < 3) {
+            val rawChunk = obj.optInt("max_chunk_bytes", 12288)
+            val rawInflight = obj.optInt("max_inflight", defaultInflight)
+            if (rawChunk >= 24576 || rawInflight >= 10 || maxPps >= 28.0) {
+                // Old v1.2.0 "Максимум" preset triggered MTProto -429 disconnects -> migrate to stable "Максимум"
+                batchMs = 8
+                maxChunk = 16384
+                maxPps = 22.0
+                maxInflight = 6
+            } else if ((batchMs == 25 && maxChunk == 8192 && maxPps == 12.0) ||
+                (batchMs == 10 && maxChunk == 16384 && maxPps == 20.0)
+            ) {
+                // Old v1.1.4 or v1.2.0 "Баланс" -> migrate to stable v1.2.1 "Баланс"
+                batchMs = 12
+                maxChunk = 12288
+                maxPps = 16.0
+                maxInflight = defaultInflight
+            }
         }
 
         return AppConfig(

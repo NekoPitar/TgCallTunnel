@@ -52,9 +52,9 @@ object TunnelController {
         runCatching { app.startService(intent) }.onFailure { stop(app) }
     }
 
-    fun start(context: Context) {
+    fun start(context: Context, clearLogs: Boolean = true) {
         scope.launch {
-            startInternal(context.applicationContext)
+            startInternal(context.applicationContext, clearLogs = clearLogs)
         }
     }
 
@@ -71,7 +71,7 @@ object TunnelController {
             AppRepository.appendLog("[СЕТЬ] Перезапуск транспорта ($reason)...")
             stopInternal(context.applicationContext, keepConnectingState = true)
             delay(600)
-            startInternal(context.applicationContext)
+            startInternal(context.applicationContext, clearLogs = false)
         }
     }
 
@@ -88,8 +88,8 @@ object TunnelController {
 
         AppRepository.updateConfig(app) { cur ->
             val nextInf = when {
-                normalized == "video" && cur.maxInflight < 8 -> 8
-                normalized == "audio" && cur.maxInflight == 8 -> 6
+                normalized == "video" && cur.maxInflight < 5 -> 5
+                normalized == "audio" && cur.maxInflight == 5 -> 4
                 else -> cur.maxInflight
             }
             cur.copy(callMode = normalized, maxInflight = nextInf)
@@ -102,8 +102,13 @@ object TunnelController {
         }
     }
 
-    private suspend fun startInternal(app: Context) = mutex.withLock {
+    private suspend fun startInternal(app: Context, clearLogs: Boolean = true) = mutex.withLock {
         if (goProcess?.isAlive == true) return@withLock
+
+        if (clearLogs) {
+            AppRepository.clearLogs()
+            AppRepository.appendLog("[СЕССИЯ] Новое подключение (v${BuildConfig.VERSION_NAME}): старые логи очищены")
+        }
 
         AppRepository.ensureLoaded(app)
         val cfg = AppRepository.config.value
@@ -157,7 +162,10 @@ object TunnelController {
         }
 
         val callModeLabel = if (cfg.callMode == "video") "Видеозвонок" else "Аудиозвонок"
-        AppRepository.appendLog("[ЯДРО] Запуск ${bin.name} (режим=${if (isVpnMode) "VPN TUN" else "SOCKS5 127.0.0.1:${cfg.localSocksPort}"}, звонок=$callModeLabel)...")
+        AppRepository.appendLog(
+            "[ЯДРО] Запуск ${bin.name} (режим=${if (isVpnMode) "VPN TUN" else "SOCKS5 127.0.0.1:${cfg.localSocksPort}"}, " +
+                "звонок=$callModeLabel, batch=${cfg.batchIntervalMs}ms, chunk=${cfg.maxChunkBytes}B, pps=${cfg.maxPps}, inflight=${cfg.maxInflight}, hybrid=${cfg.hybridFileDownlink})..."
+        )
         val proc = try {
             ProcessBuilder(bin.absolutePath, "-config", rtFile.absolutePath)
                 .directory(app.filesDir)
@@ -181,7 +189,7 @@ object TunnelController {
             BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { reader ->
                 var line = reader.readLine()
                 while (line != null) {
-                    handleProcessLine(app, line, sockName)
+                    handleProcessLine(app, proc, line, sockName)
                     line = reader.readLine()
                 }
             }
@@ -198,7 +206,7 @@ object TunnelController {
         }
     }
 
-    private fun handleProcessLine(app: Context, rawLine: String, sockName: String?) {
+    private fun handleProcessLine(app: Context, proc: Process, rawLine: String, sockName: String?) {
         val line = rawLine.trim()
         if (line.isEmpty()) return
 
@@ -207,7 +215,7 @@ object TunnelController {
             if (parts.size == 3) {
                 when (parts[1]) {
                     "TUN_READY" -> if (sockName != null) {
-                        scope.launch { establishAndSendTun(app, sockName, parts[2]) }
+                        scope.launch { establishAndSendTun(app, proc, sockName, parts[2]) }
                     }
                     "STATS" -> parseStatsEvent(parts[2])
                     "PROXY_RESULT" -> parseProxyResultEvent(parts[2])
@@ -219,8 +227,9 @@ object TunnelController {
         AppRepository.appendLog(line)
     }
 
-    private suspend fun establishAndSendTun(app: Context, sockName: String, jsonPayload: String) {
+    private suspend fun establishAndSendTun(app: Context, proc: Process, sockName: String, jsonPayload: String) {
         try {
+            if (goProcess !== proc || !proc.isAlive) return
             val obj = JSONObject(jsonPayload)
             val ip = obj.optString("ip", "10.255.0.2")
             val prefix = obj.optInt("prefix", 32)
@@ -232,11 +241,16 @@ object TunnelController {
 
             val vpn = withTimeoutOrNull(6_000L) {
                 while (TgCallVpnService.instance == null) {
+                    if (goProcess !== proc || !proc.isAlive) return@withTimeoutOrNull null
                     delay(50)
                 }
                 TgCallVpnService.instance
-            } ?: error("TgCallVpnService не успел инициализироваться")
+            } ?: run {
+                if (goProcess !== proc || !proc.isAlive) return
+                error("TgCallVpnService не успел инициализироваться")
+            }
 
+            if (goProcess !== proc || !proc.isAlive) return
             val pfd = vpn.establishTun(
                 ip = ip,
                 prefix = prefix,
@@ -245,8 +259,13 @@ object TunnelController {
                 excludedApps = cfg.excludedPackages,
                 whitelistMode = cfg.whitelistMode
             )
-            TunFdBridge.sendOnce(sockName, pfd)
+            val sent = TunFdBridge.sendOnce(sockName, pfd) { goProcess === proc && proc.isAlive }
+            if (!sent && goProcess !== proc) {
+                // Process was stopped/restarted while transferring TUN fd; avoid closing a newer process's TUN.
+                return
+            }
         } catch (e: Exception) {
+            if (goProcess !== proc || !proc.isAlive) return
             AppRepository.appendLog("[ОШИБКА TUN] ${e.message}")
             stop(app)
         }

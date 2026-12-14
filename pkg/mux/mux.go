@@ -83,10 +83,10 @@ func NewEngine(parentCtx context.Context, cfg Config) *Engine {
 		cfg.StreamWindowBytes = 1024 * 1024
 	}
 	if cfg.MaxDataPayload < 256 {
-		cfg.MaxDataPayload = 4096
+		cfg.MaxDataPayload = 3072
 	}
-	if cfg.MaxDataPayload > 4096 {
-		cfg.MaxDataPayload = 4096
+	if cfg.MaxDataPayload > 3072 {
+		cfg.MaxDataPayload = 3072
 	}
 	if cfg.DialTCP == nil {
 		d := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 20 * time.Second}
@@ -180,6 +180,30 @@ func (e *Engine) ActivePairLoad(pairID string) int {
 		}
 	}
 	return count
+}
+
+// DiagSummary returns active stream count, streams currently blocked on sendWin<=0, and buffered out-of-order chunks.
+func (e *Engine) DiagSummary() (activeStreams int, winZeroStreams int, oooChunks int) {
+	e.streamsMu.RLock()
+	list := make([]*Stream, 0, len(e.streams))
+	for _, s := range e.streams {
+		list = append(list, s)
+	}
+	e.streamsMu.RUnlock()
+
+	activeStreams = len(list)
+	for _, s := range list {
+		s.txMu.Lock()
+		if s.sendWin <= 0 && !s.txFinSent && !s.closed.Load() {
+			winZeroStreams++
+		}
+		s.txMu.Unlock()
+
+		s.rxMu.Lock()
+		oooChunks += len(s.outOfOrder)
+		s.rxMu.Unlock()
+	}
+	return activeStreams, winZeroStreams, oooChunks
 }
 
 // DialStream opens a new multiplexed L4 TCP stream to targetHostPort (client side).
@@ -707,8 +731,8 @@ type Stream struct {
 }
 
 func newStream(e *Engine, id uint32, pairID string, target string, maxPayload int, alreadyOpen bool) *Stream {
-	if maxPayload <= 0 || maxPayload > 4096 {
-		maxPayload = 4096
+	if maxPayload <= 0 || maxPayload > 3072 {
+		maxPayload = 3072
 	}
 	s := &Stream{
 		engine:     e,
